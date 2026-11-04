@@ -21,3 +21,8 @@ pinned; generate the separate online SWF through build:swf rather than replacing
 assets. Never relax an assertion or fabricate a native digest for a passing test.
 Original assets and new code have distinct provenance; do not imply an asset
 license or endorsement that has not been established.
+
+## Host access
+
+- ChatGPT connects to hosts through SentinelX.
+- Codex connects to hosts over SSH.
