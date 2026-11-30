@@ -35,6 +35,13 @@ For public hosting, configure your own HTTPS/WSS endpoint. No deployment-specifi
 addresses, credentials, infrastructure configuration or private history are
 included here.
 
+Build the container image with `docker build -t boxhead .`. It serves the game
+on port 18777. To enable file rotation, mount a persistent directory writable
+by UID 1000 outside the web root and set `LOG_DIRECTORY` to its container path.
+The server keeps `boxhead.log` and two previous files, each up to 10 MiB. Player
+join and leave messages and server status also remain on stdout for container
+log viewers. Docker manages stdout retention through its own logging driver.
+
 The checked-in online SWF and optimized Ruffle runtime are ready to build the
 web app. To regenerate the SWF from its source patches, install Java 17+ and run
 `npm run build:swf`. Runtime source patches and rebuild notes are in

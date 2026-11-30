@@ -250,13 +250,13 @@ export function createTelemetry({ rooms, peers, intervalMs = 30_000, write } = {
     ? createConsoleSink(process.stdout, { onDrop: (count) => { droppedLogs += count; } }) : null;
   const writer = write ?? consoleSink.write;
 
-  function line(value) {
+  function line(value, archiveOnly = false) {
     // An unavailable console must not break a native frame or player cleanup.
-    try { writer(value); } catch { droppedLogs += 1; }
+    try { writer(value, archiveOnly); } catch { droppedLogs += 1; }
   }
 
-  function event(eventName, fields = {}, level = 'info') {
-    line(JSON.stringify({ time: new Date().toISOString(), level, event: eventName, ...fields }));
+  function event(eventName, fields = {}, level = 'info', archiveOnly = false) {
+    line(JSON.stringify({ time: new Date().toISOString(), level, event: eventName, ...fields }), archiveOnly);
     const message = humanEvent(eventName, fields);
     if (message) line(`BOXHEAD: ${message}`);
   }
@@ -421,7 +421,7 @@ export function createTelemetry({ rooms, peers, intervalMs = 30_000, write } = {
     return result;
   }
 
-  function report(command = 'status') {
+  function report(command = 'status', periodic = false) {
     if (command === 'players') {
       for (const peer of peers) event('player_status', playerStatus(peer));
       event('player_count', { connections: peers.size, unique_playing_users: activeUsers.size });
@@ -461,8 +461,8 @@ export function createTelemetry({ rooms, peers, intervalMs = 30_000, write } = {
     };
     event('server_status', summary);
     line(`BOXHEAD METRICS rooms=${summary.rooms} players=${summary.unique_playing_users} connections=${summary.connections} cpu_pct=${summary.process_cpu_percent ?? 0} rss_mib=${summary.rss_mib ?? 0} event_loop_p95_ms=${loopP95 ?? 0} event_loop_samples=${eventLoop.count} pending_frames=${maxPending}`);
-    for (const room of roomRows) event('room_status', room);
-    for (const peer of peers) if (state(peer).membership) event('player_status', playerStatus(peer));
+    for (const room of roomRows) event('room_status', room, 'info', periodic);
+    for (const peer of peers) if (state(peer).membership) event('player_status', playerStatus(peer), 'info', periodic);
     cpuAt = cpu;
     sampleAt = now;
     eventLoop.reset();
@@ -477,7 +477,7 @@ export function createTelemetry({ rooms, peers, intervalMs = 30_000, write } = {
     event('server_ready', { mode: 'server-coordinated-lockstep', port: address.port,
       metrics_interval_ms: intervalMs, identity: 'self-declared-browser-profile' });
     line(`BOXHEAD READY port=${address.port} mode=original-lockstep`);
-    timer = setInterval(report, intervalMs);
+    timer = setInterval(() => report('status', true), intervalMs);
     timer.unref();
   }
 
