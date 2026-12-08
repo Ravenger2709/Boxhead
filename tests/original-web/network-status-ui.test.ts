@@ -9,7 +9,9 @@ vi.mock('../../apps/original-web/src/ruffle', () => ({
   fetchOnlineSWF: () => new Promise(() => {}),
 }));
 vi.mock('../../apps/original-web/src/fullscreen', () => ({ mountFullscreen: vi.fn() }));
-vi.mock('../../apps/original-web/src/player-identity', () => ({ mountPlayerIdentity: () => ({ setConnected: vi.fn() }) }));
+vi.mock('../../apps/original-web/src/player-identity', () => ({
+  mountPlayerIdentity: () => ({ setConnected: vi.fn(), hide: vi.fn() }),
+}));
 
 // UI-only contract: the DOM cover must never replace or inspect the VM world.
 const html = readFileSync('apps/original-web/index.html', 'utf8');
@@ -73,5 +75,15 @@ describe('network waiting cover', () => {
     f.ui.networkStatus(waiting); f.ui.networkStatus(null);
     expect(f.cover.hidden).toBe(true); expect(f.stage.dataset.networkPaused).toBeUndefined();
     expect(f.stage.firstElementChild).toBe(f.world); expect(mocks.destroy).not.toHaveBeenCalled();
+  });
+
+  it('informs the host when Player 2 disconnects during network wait and resumes solo', () => {
+    const f = fixture();
+    f.ui.networkStatus(waiting);
+    (f.ui as unknown as { peerLeftDuringNetworkWait: boolean }).peerLeftDuringNetworkWait = true;
+    f.ui.networkStatus({ type: 'network_status', state: 'resumed', tick: 14 });
+    expect(f.cover.hidden).toBe(true);
+    expect(f.ui.input.setEnabled).toHaveBeenLastCalledWith(true);
+    expect(f.status.textContent).toBe('Player 2 left. Your game continues. A friend can join from ROOM LIST.');
   });
 });

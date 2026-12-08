@@ -45,6 +45,7 @@ export function mountPlayerIdentity(): {
   message(): { type: 'identify'; id: string; name: string } | null;
   setConnected(connected: boolean): void;
   edit(): void;
+  hide(): void;
 } {
   try { pageIdentity ??= loadPlayerIdentity(); } catch { /* no crypto: server uses an anonymous connection id */ }
   const holder = document.createElement('form');
@@ -99,5 +100,6 @@ export function mountPlayerIdentity(): {
     message: () => pageIdentity ? { type: 'identify', ...pageIdentity } : null,
     setConnected: connected => { input.disabled = connected || pageIdentity === null; if (connected) close(); },
     edit: () => { if (!pageIdentity || input.disabled) return; input.value = pageIdentity.name; holder.hidden = false; input.focus(); input.select(); },
+    hide: () => { if (!holder.hidden) close(); },
   };
 }

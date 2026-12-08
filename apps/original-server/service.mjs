@@ -1,164 +1,34 @@
 import http from 'node:http';
 import path from 'node:path';
-import { createReadStream } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
-import { pipeline } from 'node:stream/promises';
-import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { WebSocket, WebSocketServer } from 'ws';
 import { createTelemetry, readPlayerIdentity, createRemoteAddressResolver } from './telemetry.mjs';
 import { advanceOriginalFrameDeadline } from './frame-pacer.mjs';
+import {
+  ACTION_MASK, CHECKPOINT_CHUNK_BYTES, CHECKPOINT_WIRE_BYTES, COMPLETIONS,
+  DIRECTORY_LIMIT, FRAME_MS_BY_SPEED, HASH, MAP, MAX_LIVE_BUFFERED_BYTES,
+  MAX_SEQUENCE, ROOM_ID, buildPrepareMessage, currentHostTransfer, exactKeys,
+  matchesReplayAck, readSettings, sameToken, validCheckpointChunk,
+  validCheckpointHeader, validRoomName, validateServerConfig,
+} from './protocol.mjs';
+import {
+  createStaticHttpHandler, isAllowedUpgradeOrigin, rejectUpgrade, reply, within,
+} from './http-static.mjs';
+import { clearLiveInput, clearSlotInput, sampleInput } from './input-sampler.mjs';
 
-const FRAME_MS_BY_SPEED = [80, 40, 20];
-const DEFAULT_SETTINGS = Object.freeze({ difficulty: 0, speed: 1, devils: 1, collisions: 1, damage: 1, gameAmount: 1 });
-const SETTING_MAXIMUM = { difficulty: 3, speed: 2, devils: 1, collisions: 1, damage: 1, gameAmount: 3 };
-const COMPLETIONS = new Set(['player dead', 'player1 wins', 'player2 wins', 'quit']);
-const ACTION_BITS = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
-const ACTION_MASK = ACTION_BITS.reduce((mask, bit) => mask | bit, 0);
-const MAX_SEQUENCE = 2147483647;
-const HASH = /^[a-fA-F0-9]{64}$/;
-const ROOM_ID = /^[A-Za-z0-9_-]{12}$/;
-const TOKEN = /^[A-Za-z0-9_-]{43}$/;
-const MAP = /^[A-Za-z0-9][A-Za-z0-9_ -]{0,63}$/;
-const DIRECTORY_LIMIT = 128;
-const CHECKPOINT_CHUNK_BYTES = 32768;
-const MAX_CHECKPOINT_BYTES = 4 * 1024 * 1024;
-const MAX_CHECKPOINT_RAW_BYTES = 16 * 1024 * 1024;
-const CHECKPOINT_WIRE_BYTES = 65536;
-const MIME = new Map([
-  ['.html', 'text/html; charset=utf-8'],
-  ['.js', 'text/javascript; charset=utf-8'],
-  ['.mjs', 'text/javascript; charset=utf-8'],
-  ['.css', 'text/css; charset=utf-8'],
-  ['.json', 'application/json; charset=utf-8'],
-  ['.map', 'application/json; charset=utf-8'],
-  ['.wasm', 'application/wasm'],
-  ['.swf', 'application/x-shockwave-flash'],
-  ['.png', 'image/png'],
-  ['.jpg', 'image/jpeg'],
-  ['.jpeg', 'image/jpeg'],
-  ['.gif', 'image/gif'],
-  ['.webp', 'image/webp'],
-  ['.svg', 'image/svg+xml'],
-  ['.ico', 'image/x-icon'],
-  ['.mp3', 'audio/mpeg'],
-  ['.ogg', 'audio/ogg'],
-  ['.wav', 'audio/wav'],
-  ['.woff2', 'font/woff2'],
-  ['.txt', 'text/plain; charset=utf-8'],
-]);
-
-function exactKeys(value, keys) {
-  return Object.keys(value).length === keys.length
-    && keys.every((key) => Object.hasOwn(value, key));
-}
-
-function readSettings(value) {
-  if (value === undefined) return { ...DEFAULT_SETTINGS };
-  if (!value || typeof value !== 'object' || Array.isArray(value)
-    || !exactKeys(value, Object.keys(DEFAULT_SETTINGS))
-    || !Object.entries(SETTING_MAXIMUM).every(([key, maximum]) =>
-      Number.isInteger(value[key]) && value[key] >= 0 && value[key] <= maximum)) return null;
-  return { ...value };
-}
-
-function validRoomName(value) {
-  return typeof value === 'string' && value.length >= 1 && value.length <= 48
-    && value.trim() === value && !/[\u0000-\u001f\u007f]/u.test(value);
-}
-
-function within(root, target) {
-  const relative = path.relative(root, target);
-  return relative === '' || (
-    relative !== '..'
-    && !relative.startsWith(`..${path.sep}`)
-    && !path.isAbsolute(relative)
-  );
-}
-
-function sameToken(expected, supplied) {
-  return typeof supplied === 'string'
-    && TOKEN.test(supplied)
-    && timingSafeEqual(Buffer.from(expected, 'ascii'), Buffer.from(supplied, 'ascii'));
-}
-
-function reply(response, status, body, head = false, type = 'text/plain; charset=utf-8') {
-  response.writeHead(status, {
-    'Content-Type': type,
-    'Content-Length': Buffer.byteLength(body),
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer',
-  });
-  response.end(head ? undefined : body);
-}
+// A missing ACK is not an agreement. Keep every ACK already received so a
+// later host ACK is still compared before the corresponding frame retires.
+const DEPARTED_ACK = Object.freeze({ departed: true });
 
 /**
  * Coordinates client-executed original-SWF lockstep. This service does not
  * execute a world simulation or establish that a client digest is truthful.
  */
 export function createOriginalServer(options = {}) {
-  const config = {
-    host: '0.0.0.0',
-    port: 7777,
-    webRoot: 'dist/original-web',
-    maxRooms: 32,
-    maxConnections: 128,
-    maxPayloadBytes: 1024,
-    messagesPerSecond: 140,
-    messageBurst: 200,
-    authenticationTimeoutMs: 10000,
-    lobbyTtlMs: 300000,
-    roomTtlMs: 14400000,
-    readyTimeoutMs: 195000,
-    ackTimeoutMs: 5000,
-    ackRecoveryTimeoutMs: 30000,
-    initialReplayAckTimeoutMs: 30000,
-    maxInFlightFrames: 2,
-    maxReplayInFlightFrames: 128,
-    maxReplayBatchFrames: 64,
-    maxHistoryFrames: 120000,
-    maxCatchupBarrierMs: 1500,
-    maxCatchupMs: 180000,
-    maxCheckpointMs: 30000,
-    minCheckpointHistoryTicks: 250,
-    inputTimeoutMs: 600,
-    heartbeatMs: 15000,
-    housekeepingMs: 1000,
-    shutdownGraceMs: 1000,
-    metricsIntervalMs: 30000,
-    trustedProxyIPs: [],
-    ...options,
-  };
+  const config = validateServerConfig(options);
   const remoteAddress = createRemoteAddressResolver(config.trustedProxyIPs);
-  if (typeof config.host !== 'string' || !config.host || config.host.includes('\u0000')) {
-    throw new TypeError('Invalid host');
-  }
-  if (!Number.isInteger(config.port) || config.port < 0 || config.port > 65535) {
-    throw new TypeError('Invalid port');
-  }
-  if (typeof config.webRoot !== 'string' || !config.webRoot) {
-    throw new TypeError('Invalid web root');
-  }
-  for (const key of [
-    'maxRooms', 'maxConnections', 'maxPayloadBytes', 'messagesPerSecond',
-    'messageBurst', 'authenticationTimeoutMs', 'lobbyTtlMs', 'roomTtlMs',
-    'readyTimeoutMs', 'ackTimeoutMs', 'ackRecoveryTimeoutMs', 'initialReplayAckTimeoutMs', 'heartbeatMs', 'housekeepingMs',
-    'shutdownGraceMs', 'maxInFlightFrames', 'maxReplayInFlightFrames', 'maxReplayBatchFrames', 'maxHistoryFrames', 'inputTimeoutMs',
-    'maxCatchupBarrierMs', 'maxCatchupMs', 'maxCheckpointMs', 'minCheckpointHistoryTicks',
-  ]) {
-    if (!Number.isSafeInteger(config[key]) || config[key] < 1 || config[key] > 2147483647) {
-      throw new TypeError(`Invalid ${key}`);
-    }
-  }
-  if (config.maxInFlightFrames > 32) throw new TypeError('Invalid maxInFlightFrames');
-  if (config.maxReplayInFlightFrames > 128) throw new TypeError('Invalid maxReplayInFlightFrames');
-  if (config.maxReplayBatchFrames > 64) throw new TypeError('Invalid maxReplayBatchFrames');
-  if (config.maxCatchupMs > 180000) throw new TypeError('Invalid maxCatchupMs');
-  if (config.maxCatchupBarrierMs > 5000) throw new TypeError('Invalid maxCatchupBarrierMs');
-  if (config.maxCheckpointMs > 30000) throw new TypeError('Invalid maxCheckpointMs');
-  if (config.ackRecoveryTimeoutMs > 60000) throw new TypeError('Invalid ackRecoveryTimeoutMs');
-  if (config.initialReplayAckTimeoutMs > 60000) throw new TypeError('Invalid initialReplayAckTimeoutMs');
 
   const rooms = new Map();
   const peers = new Set();
@@ -174,10 +44,40 @@ export function createOriginalServer(options = {}) {
   let stopping = false;
   let closePromise;
   let directoryQueued = false;
+  let housekeeping;
+  let heartbeat;
+
+  function closePeerGracefully(peer, closeCode, reason, { retire = false, markRejected = false } = {}) {
+    if (retire) peer.retiredClosing = true;
+    if (markRejected) peer.rejected = true;
+    clearTimeout(peer.closeTimer);
+    peer.closeTimer = undefined;
+    if (peer.ws.readyState === WebSocket.OPEN) peer.ws.close(closeCode, reason);
+    if (peer.ws.readyState !== WebSocket.CLOSED) {
+      peer.closeTimer = setTimeout(() => peer.ws.terminate(), config.shutdownGraceMs);
+      peer.closeTimer.unref();
+    }
+  }
+
+  function resetPeerMembership(peer, { completed = false, resetLastAck = true } = {}) {
+    peer.catchingUp = false;
+    peer.catchupReady = false;
+    peer.catchupSentTick = 0;
+    peer.replayBatch = 0;
+    peer.replayBatchMax = 0;
+    peer.checkpointVersion = 0;
+    peer.retiredCheckpoints.length = 0;
+    peer.room = null;
+    peer.slot = 0;
+    peer.lastSequence = -1;
+    if (resetLastAck) peer.lastAckTick = 0;
+    peer.completed = completed;
+    peer.unboundSince = performance.now();
+  }
 
   function send(peer, message) {
     if (!peer || peer.ws.readyState !== WebSocket.OPEN) return;
-    if (peer.ws.bufferedAmount > 65536) {
+    if (peer.ws.bufferedAmount > MAX_LIVE_BUFFERED_BYTES) {
       failPeer(peer, 'backpressure');
       peer.ws.terminate();
       return;
@@ -244,22 +144,6 @@ export function createOriginalServer(options = {}) {
     peer.completed = false;
   }
 
-  function prepareMessage(room, replay = false) {
-    const replayBatchMax = Math.min(config.maxReplayBatchFrames, config.maxReplayInFlightFrames);
-    return {
-      type: 'prepare', seed: room.seed, mode: room.mode, map: room.map,
-      characters: [...room.characters], swfHash: room.swfHash,
-      settings: { ...room.settings }, frameMs: room.frameMs,
-      initialPlayers: room.initialPlayers, replay, personalProgression: room.dropIn,
-      ...(room.membershipVersion ? { membershipVersion: room.membershipVersion } : {}),
-      // Existing clients validate this known field against their eight-frame cap.
-      // They ignore the optional extension and can still select their old size.
-      ...(replay ? { replayBatchMax: Math.min(8, replayBatchMax),
-        ...(replayBatchMax > 8 ? { replayBatchExtendedMax: replayBatchMax } : {}) } : {}),
-      ...(replay && !room.everJoined && room.players[0]?.checkpointVersion ? { checkpointVersion: room.players[0].checkpointVersion } : {}),
-    };
-  }
-
   function finishJoinBarrier(room) {
     const previous = { tick: room.joinBarrierTick, announced: room.joinSyncAnnounced };
     if (room.joinBarrierAt !== null) {
@@ -296,10 +180,12 @@ export function createOriginalServer(options = {}) {
 
   function startCheckpoint(room, peer) {
     const id = randomBytes(12).toString('base64url');
-    peer.checkpoint = { id, minimumTick: room.tick, header: null, parts: [], received: 0, relaying: false, forwarded: false,
+    peer.checkpoint = {
+      id, minimumTick: room.tick, header: null, parts: [], received: 0, relaying: false, forwarded: false,
       timer: setTimeout(() => {
         if (peer.room === room && peer.catchingUp && peer.checkpoint?.id === id) cancelCatchup(room, 'checkpoint_timeout');
-      }, config.maxCheckpointMs) };
+      }, config.maxCheckpointMs),
+    };
     armCatchupTimeout(peer, config.maxCheckpointMs);
     catchupCounters.checkpointRequests++;
     send(peer, { type: 'checkpoint_wait', id, timeoutMs: config.maxCheckpointMs });
@@ -316,46 +202,6 @@ export function createOriginalServer(options = {}) {
     send(peer, { type: 'checkpoint_fallback', id });
     armCatchupTimeout(peer, peer.lastAckTick === 0 ? config.initialReplayAckTimeoutMs : config.ackTimeoutMs);
     pumpCatchup(room);
-  }
-
-  function currentHostTransfer(peer, message) {
-    const room = peer.room;
-    const guest = room?.players[1];
-    if (peer.slot !== 1 || room?.phase !== 'playing' || room.activePlayers !== 1
-      || !guest?.catchingUp || !guest.checkpoint || guest.checkpoint.id !== message.id) return null;
-    return { room, guest, transfer: guest.checkpoint };
-  }
-
-  function validCheckpointHeader(value, transfer, room) {
-    const entry = room.history[value.tick - 1];
-    return exactKeys(value, ['type', 'id', 'version', 'tick', 'digest', 'encoding', 'bytes', 'uncompressedBytes', 'sha256', 'chunks'])
-      && value.version === 1 && Number.isSafeInteger(value.tick) && value.tick >= Math.max(25, transfer.minimumTick)
-      && value.tick % 25 === 0 && value.tick <= room.verifiedTick && entry?.ack.complete === null
-      && value.digest === entry?.ack.digest && (value.encoding === 'deflate' || value.encoding === 'plain')
-      && Number.isSafeInteger(value.bytes) && value.bytes > 0 && value.bytes <= MAX_CHECKPOINT_BYTES
-      && Number.isSafeInteger(value.uncompressedBytes) && value.uncompressedBytes > 0
-      && value.uncompressedBytes <= MAX_CHECKPOINT_RAW_BYTES
-      && (value.encoding !== 'plain' || value.bytes === value.uncompressedBytes)
-      && typeof value.sha256 === 'string' && /^[a-f0-9]{64}$/.test(value.sha256)
-      && value.chunks === Math.ceil(value.bytes / CHECKPOINT_CHUNK_BYTES);
-  }
-
-  function validCheckpointChunk(peer, message) {
-    if (!message || message.type !== 'checkpoint_chunk') return false;
-    const active = currentHostTransfer(peer, message);
-    const transfer = active?.transfer;
-    return !!transfer?.header && !transfer.relaying && !transfer.forwarded && exactKeys(message, ['type', 'id', 'index', 'data'])
-      && message.index === transfer.parts.length && message.index < transfer.header.chunks
-      && typeof message.data === 'string' && message.data.length > 0 && message.data.length <= 43692
-      && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(message.data);
-  }
-
-  function clearLiveInput(room) {
-    room.masks.fill(0);
-    room.pressed.fill(0);
-    room.released.fill(0);
-    room.applied.fill(0);
-    room.neutral.fill(false);
   }
 
   function beginJoinBarrier(room, peer, now) {
@@ -376,8 +222,10 @@ export function createOriginalServer(options = {}) {
     clearLiveInput(room);
     catchupCounters.barriers += 1;
     peer.lastSyncProgressAt = now;
-    const message = { type: 'join_sync', state: 'paused', tick: room.joinBarrierTick,
-      verified: peer.lastAckTick, timeoutMs: remaining };
+    const message = {
+      type: 'join_sync', state: 'paused', tick: room.joinBarrierTick,
+      verified: peer.lastAckTick, timeoutMs: remaining,
+    };
     // Notify the host first, so every subsequent guest-cancellation path can
     // explicitly release the host's bounded synchronization state.
     room.joinSyncAnnounced = true;
@@ -392,8 +240,10 @@ export function createOriginalServer(options = {}) {
     const now = performance.now();
     if (!final && now - peer.lastSyncProgressAt < 500) return;
     peer.lastSyncProgressAt = now;
-    const message = { type: 'join_sync', state: 'progress', tick: room.joinBarrierTick,
-      verified: peer.lastAckTick };
+    const message = {
+      type: 'join_sync', state: 'progress', tick: room.joinBarrierTick,
+      verified: peer.lastAckTick,
+    };
     send(room.players[0], message);
     if (room.phase === 'playing' && peer.catchingUp) send(peer, message);
   }
@@ -405,22 +255,15 @@ export function createOriginalServer(options = {}) {
     telemetry.left(peer, reason);
     clearCatchupTimers(peer);
     clearCheckpoint(peer);
-    peer.catchingUp = false;
-    peer.catchupReady = false;
-    peer.replayBatch = peer.replayBatchMax = 0;
+    const pausedTick = peer.lastAckTick;
     room.players[1] = null;
     room.ready[1] = false;
-    room.masks[1] = room.pressed[1] = room.released[1] = room.applied[1] = 0;
-    room.neutral[1] = false;
-    peer.room = null;
-    peer.slot = 0;
-    peer.lastSequence = -1;
-    peer.completed = false;
-    peer.unboundSince = performance.now();
+    clearSlotInput(room, 1);
+    resetPeerMembership(peer);
     const barrier = finishJoinBarrier(room);
     if (barrier.announced) clearLiveInput(room);
     catchupCounters.failed += 1;
-    send(peer, { type: 'paused', reason, tick: peer.lastAckTick, p1: 0, p2: 0 });
+    send(peer, { type: 'paused', reason, tick: pausedTick, p1: 0, p2: 0 });
     if (barrier.announced) send(room.players[0], { type: 'join_sync', state: 'resumed', tick: barrier.tick, joined: false });
     if (room.listed) refreshDirectory();
     scheduleFrame(room);
@@ -429,16 +272,11 @@ export function createOriginalServer(options = {}) {
   function failPeer(peer, reason) {
     if (!peer?.room) return;
     if (peer.catchingUp && peer.room.activePlayers === 1) cancelCatchup(peer.room, reason);
-    else if (peer.slot === 2 && peer.room.phase === 'playing'
-      && peer.room.membershipVersion > 0) {
+    else if (peer.slot === 2 && peer.room.phase === 'playing' && peer.room.membershipVersion > 0) {
       departGuest(peer, reason);
-    }
-    else endRoom(peer.room, reason);
+    } else endRoom(peer.room, reason);
   }
 
-  // A missing ACK is not an agreement. Keep every ACK already received so a
-  // later host ACK is still compared before the corresponding frame retires.
-  const departedAck = Object.freeze({ departed: true });
   function departGuest(peer, reason = 'peer_disconnected') {
     const room = peer.room;
     if (!room || room.players[1] !== peer || room.activePlayers !== 2) return endRoom(room, 'peer_disconnected');
@@ -446,12 +284,10 @@ export function createOriginalServer(options = {}) {
     room.players[1] = null;
     room.activePlayers = 1;
     room.ready[1] = false;
-    room.masks[1] = room.pressed[1] = room.released[1] = room.applied[1] = 0;
-    room.neutral[1] = false;
-    peer.room = null;
-    peer.slot = 0;
+    clearSlotInput(room, 1);
+    resetPeerMembership(peer, { resetLastAck: false });
     for (const pending of room.pending.values()) {
-      if (pending.acks.length === 2 && pending.acks[1] === null) pending.acks[1] = departedAck;
+      if (pending.acks.length === 2 && pending.acks[1] === null) pending.acks[1] = DEPARTED_ACK;
     }
     if (room.nextJoin) room.nextJoin = null; // No spawn frame was issued.
     else {
@@ -557,13 +393,15 @@ export function createOriginalServer(options = {}) {
     peer.replayBatch = 0;
     peer.catchupDeadline = null;
     peer.lastSyncProgressAt = -Infinity;
+    peer.checkpointVersion = 0;
+    peer.retiredCheckpoints.length = 0;
     if (!peer.catchingUp) room.characters[1] = character;
     telemetry.joined(peer, room);
     send(peer, { type: 'joined', room: room.id, slot: 2, token: room.token });
     if (peer.catchingUp && peer.room === room) {
       catchupCounters.started += 1;
       armCatchupTimeout(peer, config.readyTimeoutMs);
-      send(peer, prepareMessage(room, true));
+      send(peer, buildPrepareMessage(room, config, true));
     } else if (room.phase === 'lobby') send(room.players[0], { type: 'peer', slot: 2, connected: true });
     if (room.listed) refreshDirectory();
   }
@@ -578,28 +416,18 @@ export function createOriginalServer(options = {}) {
     room.networkRecovery = null;
     finishJoinBarrier(room);
     room.frameTimer = room.phaseTimer = room.ackTimer = undefined;
-    room.masks.fill(0);
-    room.pressed.fill(0);
-    room.released.fill(0);
-    room.applied.fill(0);
-    room.neutral.fill(false);
+    clearLiveInput(room);
     room.pending.clear();
     room.history = [];
     rooms.delete(room.id);
     if (room.listed) refreshDirectory();
     const members = room.players.filter(Boolean);
+    // Cancel active checkpoints while peer.room still links guest -> host.
+    for (const peer of members) clearCheckpoint(peer);
     for (const peer of members) {
       telemetry.left(peer, reason);
       clearCatchupTimers(peer);
-      clearCheckpoint(peer);
-      peer.catchingUp = peer.catchupReady = false;
-      peer.replayBatch = peer.replayBatchMax = 0;
-      peer.room = null;
-      peer.slot = 0;
-      peer.lastSequence = -1;
-      peer.lastAckTick = 0;
-      peer.completed = phase === 'completed';
-      peer.unboundSince = performance.now();
+      resetPeerMembership(peer, { completed: phase === 'completed' });
     }
     return members;
   }
@@ -613,10 +441,7 @@ export function createOriginalServer(options = {}) {
         // have a native ACK or key-release input in flight while receiving
         // paused. Close this session normally and discard only its remaining
         // transport data; no late message is accepted as verified gameplay.
-        peer.retiredClosing = true;
-        peer.ws.close(1000, reason);
-        peer.closeTimer = setTimeout(() => peer.ws.terminate(), config.shutdownGraceMs);
-        peer.closeTimer.unref();
+        closePeerGracefully(peer, 1000, reason, { retire: true });
       }
     }
   }
@@ -638,9 +463,7 @@ export function createOriginalServer(options = {}) {
     telemetry.rejected(peer, code);
     send(peer, { type: 'error', code });
     failPeer(peer, reason);
-    if (peer.ws.readyState === WebSocket.OPEN) peer.ws.close(closeCode, code);
-    peer.closeTimer = setTimeout(() => peer.ws.terminate(), config.shutdownGraceMs);
-    peer.closeTimer.unref();
+    closePeerGracefully(peer, closeCode, code);
   }
 
   function armAckTimeout(room) {
@@ -669,23 +492,33 @@ export function createOriginalServer(options = {}) {
 
   function beginNetworkRecovery(room) {
     if (room.phase !== 'playing' || room.networkRecovery || !room.pending.size) return;
+    const initialOldest = room.pending.values().next().value;
+    if (performance.now() < initialOldest.sentAt + config.ackTimeoutMs) return armAckTimeout(room);
     // Keep the join barrier and the transport recovery barrier independent.
     // Cancel only the unspawned guest, resuming any announced join pause first.
     if (room.players[1]?.catchingUp) cancelCatchup(room, 'host_ack_delayed');
+    if (room.phase !== 'playing' || room.networkRecovery || !room.pending.size) return;
     const oldest = room.pending.values().next().value;
     const slots = missingAckSlots(room);
     if (!slots.length) return drainAcknowledgedFrames(room);
+    const now = performance.now();
     const deadline = oldest.sentAt + config.ackTimeoutMs + config.ackRecoveryTimeoutMs;
-    room.networkRecovery = { throughTick: room.tick, deadline, startedAt: performance.now() };
+    room.networkRecovery = { throughTick: room.tick, deadline, startedAt: now };
     clearTimeout(room.frameTimer);
     room.frameTimer = undefined;
     telemetry.roomEvent('network_wait_started', room, 'ack_delayed', {
       verified_tick: room.verifiedTick, pending_frames: room.pending.size, missing_slots: slots,
-      oldest_pending_tick: oldest.frame.tick, oldest_age_ms: Math.round(performance.now() - oldest.sentAt),
+      oldest_pending_tick: oldest.frame.tick, oldest_age_ms: Math.round(now - oldest.sentAt),
     });
-    const message = { type: 'network_status', state: 'waiting', tick: room.verifiedTick,
-      timeoutMs: Math.max(1, Math.ceil(deadline - performance.now())), slots };
-    for (const member of room.players.slice(0, room.activePlayers)) send(member, message);
+    const message = {
+      type: 'network_status', state: 'waiting', tick: room.verifiedTick,
+      timeoutMs: Math.min(config.ackRecoveryTimeoutMs, Math.max(1, Math.ceil(deadline - now))), slots,
+    };
+    for (const member of room.players.slice(0, room.activePlayers)) {
+      if (room.phase !== 'playing') break;
+      send(member, message);
+    }
+    if (room.phase !== 'playing') return;
     if (room.listed) refreshDirectory();
     armAckTimeout(room);
   }
@@ -704,9 +537,7 @@ export function createOriginalServer(options = {}) {
       failPeer(guest, 'ack_timeout');
       guest.retiredClosing = true;
       send(guest, { type: 'paused', reason: 'ack_timeout', tick: room.verifiedTick, p1: 0, p2: 0 });
-      if (guest.ws.readyState === WebSocket.OPEN) guest.ws.close(1000, 'ack_timeout');
-      guest.closeTimer = setTimeout(() => guest.ws.terminate(), config.shutdownGraceMs);
-      guest.closeTimer.unref();
+      closePeerGracefully(guest, 1000, 'ack_timeout', { retire: true });
       return;
     }
     endRoom(room, 'ack_timeout');
@@ -720,16 +551,19 @@ export function createOriginalServer(options = {}) {
       verified_tick: room.verifiedTick, duration_ms: Math.round(performance.now() - recovery.startedAt),
     });
     const message = { type: 'network_status', state: 'resumed', tick: room.verifiedTick };
-    for (const member of room.players.slice(0, room.activePlayers)) send(member, message);
-    if (room.listed) refreshDirectory();
+    for (const member of room.players.slice(0, room.activePlayers)) {
+      if (room.phase !== 'playing') break;
+      send(member, message);
+    }
+    if (room.phase === 'playing' && room.listed) refreshDirectory();
   }
 
   function drainAcknowledgedFrames(room) {
     for (const [tick, pending] of room.pending) {
       if (pending.acks.some((ack) => ack === null)) break;
       const [first, second] = pending.acks;
-      if (second && second !== departedAck && first.digest !== second.digest) return endRoom(room, 'digest_mismatch', tick);
-      if (second && second !== departedAck && first.complete !== second.complete) return endRoom(room, 'completion_mismatch', tick);
+      if (second && second !== DEPARTED_ACK && first.digest !== second.digest) return endRoom(room, 'digest_mismatch', tick);
+      if (second && second !== DEPARTED_ACK && first.complete !== second.complete) return endRoom(room, 'completion_mismatch', tick);
       room.verifiedTick = tick;
       for (const member of room.players.slice(0, pending.acks.length)) {
         if (member) telemetry.played(member, room, tick);
@@ -751,38 +585,10 @@ export function createOriginalServer(options = {}) {
       if (first.complete !== null) return completeRoom(room, tick, first.complete);
     }
     finishNetworkRecovery(room);
+    if (room.phase !== 'playing') return;
     armAckTimeout(room);
     pumpCatchup(room);
     scheduleFrame(room);
-  }
-
-  function sampleInput(room, slot, now) {
-    if (now - room.inputAt[slot] > config.inputTimeoutMs) {
-      room.masks[slot] = room.pressed[slot] = room.released[slot] = 0;
-      room.neutral[slot] = true;
-    }
-    if (room.neutral[slot]) {
-      room.neutral[slot] = false;
-      room.applied[slot] = 0;
-      return 0;
-    }
-    let sampled = room.masks[slot] & ~ACTION_MASK;
-    for (const bit of ACTION_BITS) {
-      if ((room.applied[slot] & bit) && (room.released[slot] & bit)) {
-        // A release is observable before a repeated press, including when both
-        // arrived between network frames. At most one pending edge per action
-        // is retained: rapid repeated taps coalesce instead of building a queue.
-        room.released[slot] &= ~bit;
-      } else if (!(room.applied[slot] & bit) && (room.pressed[slot] & bit)) {
-        sampled |= bit;
-        room.pressed[slot] &= ~bit;
-      } else {
-        sampled |= room.masks[slot] & bit;
-        if (!(sampled & bit)) room.released[slot] &= ~bit;
-      }
-    }
-    room.applied[slot] = sampled & ACTION_MASK;
-    return sampled;
   }
 
   function scheduleFrame(room) {
@@ -806,8 +612,10 @@ export function createOriginalServer(options = {}) {
       room.tick += 1;
       room.lastFrameAt = performance.now();
       room.nextFrameDue = advanceOriginalFrameDeadline(room.nextFrameDue, room.lastFrameAt, room.frameMs);
-      const sampled = [sampleInput(room, 0, room.lastFrameAt),
-        room.activePlayers === 2 ? sampleInput(room, 1, room.lastFrameAt) : 0];
+      const sampled = [
+        sampleInput(room, 0, room.lastFrameAt, config.inputTimeoutMs),
+        room.activePlayers === 2 ? sampleInput(room, 1, room.lastFrameAt, config.inputTimeoutMs) : 0,
+      ];
       const frame = { type: 'frame', tick: room.tick, p1: sampled[0], p2: sampled[1] };
       if (room.nextJoin) {
         frame.join = room.nextJoin;
@@ -831,21 +639,368 @@ export function createOriginalServer(options = {}) {
       ? 0 : Math.max(0, Math.ceil(room.nextFrameDue - performance.now())));
   }
 
-  function matchesReplayAck(peer, message) {
+  function relayCheckpointToGuest(room, guest, transfer) {
+    transfer.relaying = true;
+    send(guest, transfer.header);
+    // One chunk at a time keeps the original 64-KiB live send guard intact
+    // even when a receiving browser or LAN socket drains slowly.
+    const relay = (index) => {
+      if (guest.room !== room || !guest.catchingUp || guest.checkpoint !== transfer) return;
+      if (index === transfer.parts.length) {
+        transfer.forwarded = true;
+        transfer.parts = [];
+        send(guest, { type: 'checkpoint_end', id: transfer.id });
+        return;
+      }
+      if (guest.ws.readyState !== WebSocket.OPEN || guest.ws.bufferedAmount > MAX_LIVE_BUFFERED_BYTES) {
+        cancelCatchup(room, 'checkpoint_send_failed');
+        return;
+      }
+      const chunk = JSON.stringify({
+        type: 'checkpoint_chunk', id: transfer.id, index,
+        data: transfer.parts[index].toString('base64'),
+      });
+      try {
+        guest.ws.send(chunk, (error) => {
+          if (guest.checkpoint !== transfer) return;
+          if (error) cancelCatchup(room, 'checkpoint_send_failed');
+          else relay(index + 1);
+        });
+      } catch { cancelCatchup(room, 'checkpoint_send_failed'); }
+    };
+    relay(0);
+  }
+
+  function handleIdentify(peer, message) {
+    const identity = readPlayerIdentity(message);
+    if (!identity) return reject(peer, 'invalid_identity');
+    if (peer.room || !telemetry.identify(peer, identity)) return reject(peer, 'identity_locked');
+  }
+
+  function handleCheckpointMessage(peer, message, checkpointChunk) {
+    if (peer.slot === 1 && peer.retiredCheckpoints.includes(message.id)) return;
+    const active = currentHostTransfer(peer, message);
+    if (!active) return reject(peer, 'unexpected_checkpoint');
+    const { room, guest, transfer } = active;
+    if (message.type === 'checkpoint_unavailable') {
+      if (!exactKeys(message, ['type', 'id']) || transfer.relaying || transfer.forwarded) {
+        return cancelCatchup(room, 'invalid_checkpoint');
+      }
+      return checkpointFallback(room, guest);
+    }
+    if (message.type === 'checkpoint_begin') {
+      if (transfer.header || !validCheckpointHeader(message, transfer, room)) {
+        return cancelCatchup(room, 'invalid_checkpoint_header');
+      }
+      transfer.header = message;
+      send(peer, { type: 'checkpoint_credit', id: transfer.id, index: 0 });
+      return;
+    }
+    if (message.type === 'checkpoint_chunk') {
+      if (!checkpointChunk) return cancelCatchup(room, 'invalid_checkpoint_chunk');
+      const bytes = Buffer.from(message.data, 'base64');
+      const expected = Math.min(CHECKPOINT_CHUNK_BYTES, transfer.header.bytes - transfer.received);
+      if (bytes.length !== expected || bytes.toString('base64') !== message.data) {
+        return cancelCatchup(room, 'invalid_checkpoint_chunk');
+      }
+      transfer.parts.push(bytes);
+      transfer.received += bytes.length;
+      send(peer, { type: 'checkpoint_credit', id: transfer.id, index: transfer.parts.length });
+      return;
+    }
+    if (!exactKeys(message, ['type', 'id']) || !transfer.header || transfer.relaying || transfer.forwarded
+      || transfer.received !== transfer.header.bytes || transfer.parts.length !== transfer.header.chunks
+      || createHash('sha256').update(Buffer.concat(transfer.parts)).digest('hex') !== transfer.header.sha256) {
+      return cancelCatchup(room, 'invalid_checkpoint_end');
+    }
+    relayCheckpointToGuest(room, guest, transfer);
+  }
+
+  function handleCheckpointApplied(peer, message) {
     const room = peer.room;
-    if (!peer.catchingUp || !peer.catchupReady || room?.phase !== 'playing'
-      || !message || typeof message !== 'object' || Array.isArray(message)
-      || message.type !== 'ack'
-      || !exactKeys(message, ['type', 'tick', 'digest',
-        ...(Object.hasOwn(message, 'complete') ? ['complete'] : [])])
+    const transfer = peer.checkpoint;
+    const header = transfer?.header;
+    if (!room || peer.slot !== 2 || !peer.catchingUp || !peer.catchupReady || !transfer?.forwarded || !header
+      || !exactKeys(message, ['type', 'id', 'tick', 'digest', 'sha256']) || message.id !== transfer.id
+      || message.tick !== header.tick || message.digest !== header.digest || message.sha256 !== header.sha256
+      || room.history[message.tick - 1]?.ack.digest !== message.digest || peer.lastAckTick !== 0 || peer.catchupSentTick !== 0) {
+      return reject(peer, 'invalid_checkpoint_attestation', 1008, 'checkpoint_state_mismatch');
+    }
+    peer.lastAckTick = header.tick;
+    peer.catchupSentTick = header.tick;
+    catchupCounters.restoredCheckpoints++;
+    catchupCounters.checkpointBytes += header.bytes;
+    clearCheckpoint(peer);
+    armCatchupTimeout(peer, config.ackTimeoutMs);
+    pumpCatchup(room);
+  }
+
+  function handleList(peer, message, now) {
+    if (!exactKeys(message, ['type', 'swfHash'])) return reject(peer, 'invalid_message');
+    if (peer.room) return reject(peer, 'already_joined');
+    if (typeof message.swfHash !== 'string' || !HASH.test(message.swfHash)) return reject(peer, 'invalid_list');
+    browse(peer, message.swfHash, now);
+    sendRooms(peer, now);
+  }
+
+  function handleCreate(peer, message, now) {
+    if (!exactKeys(message, ['type', 'swfHash', 'mode', 'map', 'characters',
+      ...['settings', 'name', 'listed', 'dropIn'].filter((key) => Object.hasOwn(message, key))])) {
+      return reject(peer, 'invalid_message');
+    }
+    if (peer.room) return reject(peer, 'already_joined');
+    const settings = readSettings(message.settings);
+    if (!settings || typeof message.swfHash !== 'string' || !HASH.test(message.swfHash)
+      || !['Coop', 'DeathMatch'].includes(message.mode)
+      || typeof message.map !== 'string' || !MAP.test(message.map)
+      || !Array.isArray(message.characters) || message.characters.length !== 2
+      || !message.characters.every((value) => Number.isInteger(value) && value >= 0 && value <= 3)
+      || (Object.hasOwn(message, 'name') && !validRoomName(message.name))
+      || (Object.hasOwn(message, 'listed') && typeof message.listed !== 'boolean')
+      || (Object.hasOwn(message, 'dropIn') && typeof message.dropIn !== 'boolean')) {
+      return reject(peer, 'invalid_create');
+    }
+    if (rooms.size >= config.maxRooms) return reject(peer, 'room_capacity');
+    let id;
+    do { id = randomBytes(9).toString('base64url'); } while (rooms.has(id));
+    const room = {
+      id,
+      token: randomBytes(32).toString('base64url'),
+      name: message.name ?? `Boxhead ${message.mode}`,
+      listed: message.listed === true,
+      dropIn: message.dropIn === true,
+      swfHash: message.swfHash.toLowerCase(),
+      mode: message.mode,
+      map: message.map,
+      characters: [...message.characters],
+      settings,
+      frameMs: FRAME_MS_BY_SPEED[settings.speed],
+      seed: null,
+      phase: 'lobby',
+      players: [peer, null],
+      initialPlayers: 2,
+      activePlayers: 1,
+      history: [],
+      historyAvailable: message.dropIn === true,
+      nextJoin: null,
+      nextLeave: null,
+      leavePending: false,
+      everJoined: false,
+      membershipVersion: 0,
+      joinBarrierAt: null,
+      joinBarrierTick: null,
+      joinBarrierDeadline: null,
+      joinSyncAnnounced: false,
+      networkRecovery: null,
+      ready: [false, false],
+      masks: [0, 0],
+      pressed: [0, 0],
+      released: [0, 0],
+      applied: [0, 0],
+      neutral: [false, false],
+      inputAt: [now, now],
+      pending: new Map(),
+      terminalTick: null,
+      verifiedTick: 0,
+      tick: 0,
+      lastFrameAt: -Infinity,
+      nextFrameDue: null,
+      createdAt: now,
+      lastActivity: now,
+      frameTimer: undefined,
+      phaseTimer: undefined,
+      ackTimer: undefined,
+    };
+    rooms.set(id, room);
+    peer.room = room;
+    peer.slot = 1;
+    peer.lastSequence = -1;
+    peer.lastAckTick = 0;
+    peer.completed = false;
+    peer.browseHash = null;
+    peer.checkpointVersion = 0;
+    peer.retiredCheckpoints.length = 0;
+    telemetry.roomEvent('room_created', room);
+    telemetry.joined(peer, room);
+    send(peer, { type: 'joined', room: id, slot: 1, token: room.token });
+    if (room.listed) refreshDirectory();
+  }
+
+  function handleJoin(peer, message, now) {
+    if (!exactKeys(message, ['type', 'room', 'token', 'swfHash',
+      ...(Object.hasOwn(message, 'character') ? ['character'] : [])])) return reject(peer, 'invalid_message');
+    if (peer.room) return reject(peer, 'already_joined');
+    if (Object.hasOwn(message, 'character')
+      && (!Number.isInteger(message.character) || message.character < 0 || message.character > 3)) {
+      return reject(peer, 'invalid_join');
+    }
+    const room = typeof message.room === 'string' && ROOM_ID.test(message.room) ? rooms.get(message.room) : null;
+    if (!room || !sameToken(room.token, message.token)) return reject(peer, 'join_denied');
+    const expired = expirationReason(room, now);
+    if (expired) {
+      endRoom(room, expired);
+      return reject(peer, 'join_denied');
+    }
+    if (typeof message.swfHash !== 'string' || !HASH.test(message.swfHash)
+      || message.swfHash.toLowerCase() !== room.swfHash) return reject(peer, 'swf_mismatch');
+    if (!canJoinRoom(room, now)) return reject(peer, 'room_full');
+    joinRoom(peer, room, now, message.character);
+  }
+
+  function handleJoinOpen(peer, message, now) {
+    if (!exactKeys(message, ['type', 'room', 'swfHash',
+      ...(Object.hasOwn(message, 'character') ? ['character'] : [])])) return reject(peer, 'invalid_message');
+    if (peer.room) return reject(peer, 'already_joined');
+    if (typeof message.room !== 'string' || !ROOM_ID.test(message.room)
+      || typeof message.swfHash !== 'string' || !HASH.test(message.swfHash)
+      || (Object.hasOwn(message, 'character')
+        && (!Number.isInteger(message.character) || message.character < 0 || message.character > 3))) {
+      return reject(peer, 'invalid_join');
+    }
+    const room = rooms.get(message.room);
+    const expired = room && expirationReason(room, now);
+    if (expired) endRoom(room, expired);
+    const available = room && !expired && openRoom(room, now);
+    const compatible = available && room.swfHash === message.swfHash.toLowerCase();
+    if (!compatible) {
+      // A room can fill or disappear between display and click. Keep this
+      // connection browsing so the user can choose another current room.
+      browse(peer, message.swfHash, now);
+      send(peer, { type: 'join_failed', room: message.room, code: available ? 'swf_mismatch' : 'unavailable' });
+      sendRooms(peer, now);
+      return;
+    }
+    joinRoom(peer, room, now, message.character);
+  }
+
+  function handleStart(peer, message, now) {
+    if (!exactKeys(message, ['type'])) return reject(peer, 'invalid_message');
+    const room = peer.room;
+    if (!room || peer.slot !== 1 || room.phase !== 'lobby') return reject(peer, 'invalid_start');
+    if (!room.players[1] && !room.dropIn) {
+      send(peer, { type: 'error', code: 'not_paired' });
+      return;
+    }
+    room.phase = 'preparing';
+    room.initialPlayers = room.players[1] ? 2 : 1;
+    room.activePlayers = room.initialPlayers;
+    room.membershipVersion = room.dropIn ? (room.initialPlayers === 1 && room.mode === 'Coop' ? 1 : 2) : 0;
+    room.historyAvailable = room.dropIn;
+    room.everJoined = room.initialPlayers === 2;
+    if (room.listed) refreshDirectory();
+    room.seed = randomInt(1, 2147483647);
+    clearLiveInput(room);
+    room.lastActivity = now;
+    room.phaseTimer = setTimeout(() => endRoom(room, 'ready_timeout'), config.readyTimeoutMs);
+    const prepare = buildPrepareMessage(room, config);
+    for (const member of room.players.slice(0, room.activePlayers)) {
+      if (room.phase !== 'preparing') break;
+      send(member, prepare);
+    }
+  }
+
+  function handleReady(peer, message, now) {
+    const batching = Object.hasOwn(message, 'replayBatch');
+    const checkpoint = Object.hasOwn(message, 'checkpointVersion');
+    if (!exactKeys(message, ['type', ...(batching ? ['replayBatch'] : []), ...(checkpoint ? ['checkpointVersion'] : [])])
+      || (checkpoint && message.checkpointVersion !== 1 && message.checkpointVersion !== 2)) return reject(peer, 'invalid_message');
+    const room = peer.room;
+    if (room?.phase === 'playing' && peer.catchingUp) {
+      if (peer.catchupReady) return reject(peer, 'invalid_ready');
+      if (batching && (!Number.isInteger(message.replayBatch) || message.replayBatch < 1
+        || message.replayBatch > peer.replayBatchMax || message.replayBatch > 64)) return reject(peer, 'invalid_ready');
+      peer.replayBatch = batching ? message.replayBatch : 0;
+      peer.catchupReady = true;
+      peer.checkpointVersion = checkpoint ? message.checkpointVersion : 0;
+      peer.catchupDeadline = now + config.maxCatchupMs;
+      // This deadline is never renewed by ACKs or progress notifications.
+      peer.catchupAbsoluteTimer = setTimeout(() => {
+        if (peer.catchingUp) cancelCatchup(peer.room, 'catchup_deadline');
+      }, config.maxCatchupMs);
+      // Replaying a short verified prefix avoids the synchronous capture
+      // and fresh-world restore cost when a match has only just started.
+      if (checkpoint && !room.everJoined && room.players[0]?.checkpointVersion === peer.checkpointVersion
+        && room.verifiedTick >= config.minCheckpointHistoryTicks) startCheckpoint(room, peer);
+      else { armCatchupTimeout(peer, config.initialReplayAckTimeoutMs); pumpCatchup(room); }
+      return;
+    }
+    if (batching || !room || room.phase !== 'preparing' || room.ready[peer.slot - 1]) return reject(peer, 'invalid_ready');
+    room.ready[peer.slot - 1] = true;
+    peer.checkpointVersion = checkpoint ? message.checkpointVersion : 0;
+    room.lastActivity = now;
+    if (room.ready.slice(0, room.activePlayers).every(Boolean)) {
+      clearTimeout(room.phaseTimer);
+      room.phaseTimer = undefined;
+      room.phase = 'playing';
+      telemetry.roomEvent('room_started', room);
+      if (room.listed) refreshDirectory();
+      scheduleFrame(room);
+    }
+  }
+
+  function handleInput(peer, message, now) {
+    if (!exactKeys(message, ['type', 'seq', 'mask',
+      ...(Object.hasOwn(message, 'clear') ? ['clear'] : [])])) return reject(peer, 'invalid_message');
+    const room = peer.room;
+    if (!room || peer.catchingUp || !Number.isInteger(message.seq) || message.seq < 0 || message.seq > MAX_SEQUENCE
+      || message.seq <= peer.lastSequence || !Number.isInteger(message.mask) || message.mask < 0 || message.mask > 131071
+      || (Object.hasOwn(message, 'clear') && (message.clear !== true || message.mask !== 0))) {
+      return reject(peer, 'invalid_input');
+    }
+    peer.lastSequence = message.seq;
+    const slot = peer.slot - 1;
+    if (room.joinBarrierAt !== null) {
+      // Keep sequence validation, but taps/held masks received while the
+      // host is frozen must not become stale actions after resumption.
+      room.inputAt[slot] = now;
+      room.lastActivity = now;
+      return;
+    }
+    if (message.clear) {
+      room.pressed[slot] = room.released[slot] = 0;
+      room.neutral[slot] = true;
+    } else {
+      room.pressed[slot] |= message.mask & ~room.masks[slot] & ACTION_MASK;
+      room.released[slot] |= room.masks[slot] & ~message.mask & ACTION_MASK;
+    }
+    room.masks[slot] = message.mask;
+    room.inputAt[slot] = now;
+    room.lastActivity = now;
+  }
+
+  function handleAck(peer, message, now, replayAck) {
+    if (!exactKeys(message, ['type', 'tick', 'digest',
+      ...(Object.hasOwn(message, 'complete') ? ['complete'] : [])])) return reject(peer, 'invalid_message');
+    const room = peer.room;
+    if (peer.catchingUp && room?.phase === 'playing') {
+      if (!replayAck) {
+        return reject(peer, 'invalid_replay_ack', 1008, 'replay_digest_mismatch');
+      }
+      peer.lastAckTick = message.tick;
+      catchupCounters.verifiedReplayFrames += 1;
+      armCatchupTimeout(peer, config.ackTimeoutMs);
+      pumpCatchup(room);
+      return;
+    }
+    const frame = room?.pending.get(message.tick);
+    if (!room || room.phase !== 'playing' || !frame
       || !Number.isInteger(message.tick) || message.tick !== peer.lastAckTick + 1
-      || message.tick > peer.catchupSentTick
-      || typeof message.digest !== 'string' || message.digest.length < 1
-      || message.digest.length > 256 || !/^[!-~]+$/.test(message.digest)
-      || (Object.hasOwn(message, 'complete') && !COMPLETIONS.has(message.complete))) return false;
-    const entry = room.history[message.tick - 1];
-    return !!entry && message.digest === entry.ack.digest
-      && (message.complete ?? null) === entry.ack.complete;
+      || frame.acks[peer.slot - 1] !== null
+      || typeof message.digest !== 'string' || message.digest.length < 1 || message.digest.length > 256
+      || !/^[!-~]+$/.test(message.digest)
+      || (Object.hasOwn(message, 'complete') && !COMPLETIONS.has(message.complete))) return reject(peer, 'invalid_ack');
+    peer.lastAckTick = message.tick;
+    frame.acks[peer.slot - 1] = { digest: message.digest, complete: message.complete ?? null };
+    telemetry.acknowledge(peer, frame.sentAt, now);
+    room.lastActivity = now;
+    if (message.complete !== undefined) {
+      room.terminalTick = room.terminalTick === null ? message.tick : Math.min(room.terminalTick, message.tick);
+      clearTimeout(room.frameTimer);
+      room.frameTimer = undefined;
+    }
+    // A replaying spectator is checked separately against the retained
+    // host native digest and never delays the live host.
+    drainAcknowledgedFrames(room);
   }
 
   function handleMessage(peer, data, binary) {
@@ -856,7 +1011,8 @@ export function createOriginalServer(options = {}) {
       peer.rateTokens + (now - peer.rateAt) * config.messagesPerSecond / 1000,
     );
     peer.rateAt = now;
-    let message, invalidJson = false;
+    let message;
+    let invalidJson = false;
     if (!binary && data.length <= Math.max(config.maxPayloadBytes, CHECKPOINT_WIRE_BYTES)) {
       try { message = JSON.parse(data.toString('utf8')); }
       catch { invalidJson = true; }
@@ -883,422 +1039,29 @@ export function createOriginalServer(options = {}) {
     peer.lastActivity = now;
 
     switch (message.type) {
-      case 'identify': {
-        const identity = readPlayerIdentity(message);
-        if (!identity) return reject(peer, 'invalid_identity');
-        if (peer.room || !telemetry.identify(peer, identity)) return reject(peer, 'identity_locked');
-        return;
-      }
+      case 'identify': return handleIdentify(peer, message);
       case 'checkpoint_begin':
       case 'checkpoint_chunk':
       case 'checkpoint_end':
-      case 'checkpoint_unavailable': {
-        if (peer.slot === 1 && peer.retiredCheckpoints.includes(message.id)) return;
-        const active = currentHostTransfer(peer, message);
-        if (!active) return reject(peer, 'unexpected_checkpoint');
-        const { room, guest, transfer } = active;
-        if (message.type === 'checkpoint_unavailable') {
-          if (!exactKeys(message, ['type', 'id']) || transfer.relaying || transfer.forwarded) return cancelCatchup(room, 'invalid_checkpoint');
-          return checkpointFallback(room, guest);
-        }
-        if (message.type === 'checkpoint_begin') {
-          if (transfer.header || !validCheckpointHeader(message, transfer, room)) return cancelCatchup(room, 'invalid_checkpoint_header');
-          transfer.header = message;
-          send(peer, { type: 'checkpoint_credit', id: transfer.id, index: 0 });
-          return;
-        }
-        if (message.type === 'checkpoint_chunk') {
-          if (!checkpointChunk) return cancelCatchup(room, 'invalid_checkpoint_chunk');
-          const bytes = Buffer.from(message.data, 'base64');
-          const expected = Math.min(CHECKPOINT_CHUNK_BYTES, transfer.header.bytes - transfer.received);
-          if (bytes.length !== expected || bytes.toString('base64') !== message.data) return cancelCatchup(room, 'invalid_checkpoint_chunk');
-          transfer.parts.push(bytes);
-          transfer.received += bytes.length;
-          send(peer, { type: 'checkpoint_credit', id: transfer.id, index: transfer.parts.length });
-          return;
-        }
-        if (!exactKeys(message, ['type', 'id']) || !transfer.header || transfer.relaying || transfer.forwarded
-          || transfer.received !== transfer.header.bytes || transfer.parts.length !== transfer.header.chunks
-          || createHash('sha256').update(Buffer.concat(transfer.parts)).digest('hex') !== transfer.header.sha256) {
-          return cancelCatchup(room, 'invalid_checkpoint_end');
-        }
-        transfer.relaying = true;
-        send(guest, transfer.header);
-        // One chunk at a time keeps the original 64-KiB live send guard intact
-        // even when a receiving browser or LAN socket drains slowly.
-        const relay = index => {
-          if (guest.room !== room || !guest.catchingUp || guest.checkpoint !== transfer) return;
-          if (index === transfer.parts.length) {
-            transfer.forwarded = true;
-            transfer.parts = [];
-            send(guest, { type: 'checkpoint_end', id: transfer.id });
-            return;
-          }
-          if (guest.ws.readyState !== WebSocket.OPEN || guest.ws.bufferedAmount > 65536) {
-            cancelCatchup(room, 'checkpoint_send_failed'); return;
-          }
-          const chunk = JSON.stringify({ type: 'checkpoint_chunk', id: transfer.id, index,
-            data: transfer.parts[index].toString('base64') });
-          try {
-            guest.ws.send(chunk, error => {
-              if (guest.checkpoint !== transfer) return;
-              if (error) cancelCatchup(room, 'checkpoint_send_failed');
-              else relay(index + 1);
-            });
-          } catch { cancelCatchup(room, 'checkpoint_send_failed'); }
-        };
-        relay(0);
-        return;
-      }
-      case 'checkpoint_applied': {
-        const room = peer.room;
-        const transfer = peer.checkpoint;
-        const header = transfer?.header;
-        if (!room || peer.slot !== 2 || !peer.catchingUp || !peer.catchupReady || !transfer?.forwarded || !header
-          || !exactKeys(message, ['type', 'id', 'tick', 'digest', 'sha256']) || message.id !== transfer.id
-          || message.tick !== header.tick || message.digest !== header.digest || message.sha256 !== header.sha256
-          || room.history[message.tick - 1]?.ack.digest !== message.digest || peer.lastAckTick !== 0 || peer.catchupSentTick !== 0) {
-          return reject(peer, 'invalid_checkpoint_attestation', 1008, 'checkpoint_state_mismatch');
-        }
-        peer.lastAckTick = header.tick;
-        peer.catchupSentTick = header.tick;
-        catchupCounters.restoredCheckpoints++;
-        catchupCounters.checkpointBytes += header.bytes;
-        clearCheckpoint(peer);
-        armCatchupTimeout(peer, config.ackTimeoutMs);
-        pumpCatchup(room);
-        return;
-      }
-      case 'list': {
-        if (!exactKeys(message, ['type', 'swfHash'])) return reject(peer, 'invalid_message');
-        if (peer.room) return reject(peer, 'already_joined');
-        if (typeof message.swfHash !== 'string' || !HASH.test(message.swfHash)) return reject(peer, 'invalid_list');
-        browse(peer, message.swfHash, now);
-        sendRooms(peer, now);
-        return;
-      }
-      case 'create': {
-        if (!exactKeys(message, ['type', 'swfHash', 'mode', 'map', 'characters',
-          ...['settings', 'name', 'listed', 'dropIn'].filter((key) => Object.hasOwn(message, key))])) {
-          return reject(peer, 'invalid_message');
-        }
-        if (peer.room) return reject(peer, 'already_joined');
-        const settings = readSettings(message.settings);
-        if (!settings || typeof message.swfHash !== 'string' || !HASH.test(message.swfHash)
-          || !['Coop', 'DeathMatch'].includes(message.mode)
-          || typeof message.map !== 'string' || !MAP.test(message.map)
-          || !Array.isArray(message.characters) || message.characters.length !== 2
-          || !message.characters.every((value) => Number.isInteger(value) && value >= 0 && value <= 3)
-          || (Object.hasOwn(message, 'name') && !validRoomName(message.name))
-          || (Object.hasOwn(message, 'listed') && typeof message.listed !== 'boolean')
-          || (Object.hasOwn(message, 'dropIn') && typeof message.dropIn !== 'boolean')) {
-          return reject(peer, 'invalid_create');
-        }
-        if (rooms.size >= config.maxRooms) return reject(peer, 'room_capacity');
-        let id;
-        do { id = randomBytes(9).toString('base64url'); } while (rooms.has(id));
-        const room = {
-          id,
-          token: randomBytes(32).toString('base64url'),
-          name: message.name ?? `Boxhead ${message.mode}`,
-          listed: message.listed === true,
-          dropIn: message.dropIn === true,
-          swfHash: message.swfHash.toLowerCase(),
-          mode: message.mode,
-          map: message.map,
-          characters: [...message.characters],
-          settings,
-          frameMs: FRAME_MS_BY_SPEED[settings.speed],
-          seed: null,
-          phase: 'lobby',
-          players: [peer, null],
-          initialPlayers: 2,
-          activePlayers: 1,
-          history: [],
-          historyAvailable: message.dropIn === true,
-          nextJoin: null,
-          nextLeave: null,
-          leavePending: false,
-          everJoined: false,
-          membershipVersion: 0,
-          joinBarrierAt: null,
-          joinBarrierTick: null,
-          joinBarrierDeadline: null,
-          joinSyncAnnounced: false,
-          networkRecovery: null,
-          ready: [false, false],
-          masks: [0, 0],
-          pressed: [0, 0],
-          released: [0, 0],
-          applied: [0, 0],
-          neutral: [false, false],
-          inputAt: [now, now],
-          pending: new Map(),
-          terminalTick: null,
-          verifiedTick: 0,
-          tick: 0,
-          lastFrameAt: -Infinity,
-          nextFrameDue: null,
-          createdAt: now,
-          lastActivity: now,
-          frameTimer: undefined,
-          phaseTimer: undefined,
-          ackTimer: undefined,
-        };
-        rooms.set(id, room);
-        peer.room = room;
-        peer.slot = 1;
-        peer.lastSequence = -1;
-        peer.lastAckTick = 0;
-        peer.completed = false;
-        peer.browseHash = null;
-        telemetry.roomEvent('room_created', room);
-        telemetry.joined(peer, room);
-        send(peer, { type: 'joined', room: id, slot: 1, token: room.token });
-        if (room.listed) refreshDirectory();
-        return;
-      }
-      case 'join': {
-        if (!exactKeys(message, ['type', 'room', 'token', 'swfHash',
-          ...(Object.hasOwn(message, 'character') ? ['character'] : [])])) return reject(peer, 'invalid_message');
-        if (peer.room) return reject(peer, 'already_joined');
-        if (Object.hasOwn(message, 'character')
-          && (!Number.isInteger(message.character) || message.character < 0 || message.character > 3)) {
-          return reject(peer, 'invalid_join');
-        }
-        const room = typeof message.room === 'string' && ROOM_ID.test(message.room) ? rooms.get(message.room) : null;
-        if (!room || !sameToken(room.token, message.token)) return reject(peer, 'join_denied');
-        const expired = expirationReason(room, now);
-        if (expired) {
-          endRoom(room, expired);
-          return reject(peer, 'join_denied');
-        }
-        if (typeof message.swfHash !== 'string' || !HASH.test(message.swfHash)
-          || message.swfHash.toLowerCase() !== room.swfHash) return reject(peer, 'swf_mismatch');
-        if (!canJoinRoom(room, now)) return reject(peer, 'room_full');
-        joinRoom(peer, room, now, message.character);
-        return;
-      }
-      case 'join_open': {
-        if (!exactKeys(message, ['type', 'room', 'swfHash',
-          ...(Object.hasOwn(message, 'character') ? ['character'] : [])])) return reject(peer, 'invalid_message');
-        if (peer.room) return reject(peer, 'already_joined');
-        if (typeof message.room !== 'string' || !ROOM_ID.test(message.room)
-          || typeof message.swfHash !== 'string' || !HASH.test(message.swfHash)
-          || (Object.hasOwn(message, 'character')
-            && (!Number.isInteger(message.character) || message.character < 0 || message.character > 3))) {
-          return reject(peer, 'invalid_join');
-        }
-        const room = rooms.get(message.room);
-        const expired = room && expirationReason(room, now);
-        if (expired) endRoom(room, expired);
-        const available = room && !expired && openRoom(room, now);
-        const compatible = available && room.swfHash === message.swfHash.toLowerCase();
-        if (!compatible) {
-          // A room can fill or disappear between display and click. Keep this
-          // connection browsing so the user can choose another current room.
-          browse(peer, message.swfHash, now);
-          send(peer, { type: 'join_failed', room: message.room, code: available ? 'swf_mismatch' : 'unavailable' });
-          sendRooms(peer, now);
-          return;
-        }
-        joinRoom(peer, room, now, message.character);
-        return;
-      }
-      case 'start': {
-        if (!exactKeys(message, ['type'])) return reject(peer, 'invalid_message');
-        const room = peer.room;
-        if (!room || peer.slot !== 1 || room.phase !== 'lobby') return reject(peer, 'invalid_start');
-        if (!room.players[1] && !room.dropIn) {
-          send(peer, { type: 'error', code: 'not_paired' });
-          return;
-        }
-        room.phase = 'preparing';
-        room.initialPlayers = room.players[1] ? 2 : 1;
-        room.activePlayers = room.initialPlayers;
-        room.membershipVersion = room.dropIn ? (room.initialPlayers === 1 && room.mode === 'Coop' ? 1 : 2) : 0;
-        room.historyAvailable = room.dropIn;
-        room.everJoined = room.initialPlayers === 2;
-        if (room.listed) refreshDirectory();
-        room.seed = randomInt(1, 2147483647);
-        room.masks.fill(0);
-        room.pressed.fill(0);
-        room.released.fill(0);
-        room.applied.fill(0);
-        room.neutral.fill(false);
-        room.lastActivity = now;
-        room.phaseTimer = setTimeout(() => endRoom(room, 'ready_timeout'), config.readyTimeoutMs);
-        const prepare = prepareMessage(room);
-        for (const member of room.players.slice(0, room.activePlayers)) {
-          if (room.phase !== 'preparing') break;
-          send(member, prepare);
-        }
-        return;
-      }
-      case 'ready': {
-        const batching = Object.hasOwn(message, 'replayBatch');
-        const checkpoint = Object.hasOwn(message, 'checkpointVersion');
-        if (!exactKeys(message, ['type', ...(batching ? ['replayBatch'] : []), ...(checkpoint ? ['checkpointVersion'] : [])])
-          || (checkpoint && message.checkpointVersion !== 1 && message.checkpointVersion !== 2)) return reject(peer, 'invalid_message');
-        const room = peer.room;
-        if (room?.phase === 'playing' && peer.catchingUp) {
-          if (peer.catchupReady) return reject(peer, 'invalid_ready');
-          if (batching && (!Number.isInteger(message.replayBatch) || message.replayBatch < 1
-            || message.replayBatch > peer.replayBatchMax || message.replayBatch > 64)) return reject(peer, 'invalid_ready');
-          peer.replayBatch = batching ? message.replayBatch : 0;
-          peer.catchupReady = true;
-          peer.checkpointVersion = checkpoint ? message.checkpointVersion : 0;
-          peer.catchupDeadline = now + config.maxCatchupMs;
-          // This deadline is never renewed by ACKs or progress notifications.
-          peer.catchupAbsoluteTimer = setTimeout(() => {
-            if (peer.catchingUp) cancelCatchup(peer.room, 'catchup_deadline');
-          }, config.maxCatchupMs);
-          // Replaying a short verified prefix avoids the synchronous capture
-          // and fresh-world restore cost when a match has only just started.
-          if (checkpoint && !room.everJoined && room.players[0]?.checkpointVersion === peer.checkpointVersion
-            && room.verifiedTick >= config.minCheckpointHistoryTicks) startCheckpoint(room, peer);
-          else { armCatchupTimeout(peer, config.initialReplayAckTimeoutMs); pumpCatchup(room); }
-          return;
-        }
-        if (batching || !room || room.phase !== 'preparing' || room.ready[peer.slot - 1]) return reject(peer, 'invalid_ready');
-        room.ready[peer.slot - 1] = true;
-        peer.checkpointVersion = checkpoint ? message.checkpointVersion : 0;
-        room.lastActivity = now;
-        if (room.ready.slice(0, room.activePlayers).every(Boolean)) {
-          clearTimeout(room.phaseTimer);
-          room.phaseTimer = undefined;
-          room.phase = 'playing';
-          telemetry.roomEvent('room_started', room);
-          if (room.listed) refreshDirectory();
-          scheduleFrame(room);
-        }
-        return;
-      }
-      case 'input': {
-        if (!exactKeys(message, ['type', 'seq', 'mask',
-          ...(Object.hasOwn(message, 'clear') ? ['clear'] : [])])) return reject(peer, 'invalid_message');
-        const room = peer.room;
-        if (!room || peer.catchingUp || !Number.isInteger(message.seq) || message.seq < 0 || message.seq > MAX_SEQUENCE
-          || message.seq <= peer.lastSequence || !Number.isInteger(message.mask) || message.mask < 0 || message.mask > 131071
-          || (Object.hasOwn(message, 'clear') && (message.clear !== true || message.mask !== 0))) {
-          return reject(peer, 'invalid_input');
-        }
-        peer.lastSequence = message.seq;
-        const slot = peer.slot - 1;
-        if (room.joinBarrierAt !== null) {
-          // Keep sequence validation, but taps/held masks received while the
-          // host is frozen must not become stale actions after resumption.
-          room.inputAt[slot] = now;
-          room.lastActivity = now;
-          return;
-        }
-        if (message.clear) {
-          room.pressed[slot] = room.released[slot] = 0;
-          room.neutral[slot] = true;
-        } else {
-          room.pressed[slot] |= message.mask & ~room.masks[slot] & ACTION_MASK;
-          room.released[slot] |= room.masks[slot] & ~message.mask & ACTION_MASK;
-        }
-        room.masks[slot] = message.mask;
-        room.inputAt[slot] = now;
-        room.lastActivity = now;
-        return;
-      }
-      case 'ack': {
-        if (!exactKeys(message, ['type', 'tick', 'digest',
-          ...(Object.hasOwn(message, 'complete') ? ['complete'] : [])])) return reject(peer, 'invalid_message');
-        const room = peer.room;
-        if (peer.catchingUp && room?.phase === 'playing') {
-          if (!replayAck) {
-            return reject(peer, 'invalid_replay_ack', 1008, 'replay_digest_mismatch');
-          }
-          peer.lastAckTick = message.tick;
-          catchupCounters.verifiedReplayFrames += 1;
-          armCatchupTimeout(peer, config.ackTimeoutMs);
-          pumpCatchup(room);
-          return;
-        }
-        const frame = room?.pending.get(message.tick);
-        if (!room || room.phase !== 'playing' || !frame
-          || !Number.isInteger(message.tick) || message.tick !== peer.lastAckTick + 1
-          || frame.acks[peer.slot - 1] !== null
-          || typeof message.digest !== 'string' || message.digest.length < 1 || message.digest.length > 256
-          || !/^[!-~]+$/.test(message.digest)
-          || (Object.hasOwn(message, 'complete') && !COMPLETIONS.has(message.complete))) return reject(peer, 'invalid_ack');
-        peer.lastAckTick = message.tick;
-        frame.acks[peer.slot - 1] = { digest: message.digest, complete: message.complete ?? null };
-        telemetry.acknowledge(peer, frame.sentAt, now);
-        room.lastActivity = now;
-        if (message.complete !== undefined) {
-          room.terminalTick = room.terminalTick === null ? message.tick : Math.min(room.terminalTick, message.tick);
-          clearTimeout(room.frameTimer);
-          room.frameTimer = undefined;
-        }
-        // A replaying spectator is checked separately against the retained
-        // host native digest and never delays the live host.
-        drainAcknowledgedFrames(room);
-        return;
-      }
-      default:
-        return reject(peer, 'unknown_message');
+      case 'checkpoint_unavailable': return handleCheckpointMessage(peer, message, checkpointChunk);
+      case 'checkpoint_applied': return handleCheckpointApplied(peer, message);
+      case 'list': return handleList(peer, message, now);
+      case 'create': return handleCreate(peer, message, now);
+      case 'join': return handleJoin(peer, message, now);
+      case 'join_open': return handleJoinOpen(peer, message, now);
+      case 'start': return handleStart(peer, message, now);
+      case 'ready': return handleReady(peer, message, now);
+      case 'input': return handleInput(peer, message, now);
+      case 'ack': return handleAck(peer, message, now, replayAck);
+      default: return reject(peer, 'unknown_message');
     }
   }
 
-  async function handleHttp(request, response) {
-    const head = request.method === 'HEAD';
-    if (request.method !== 'GET' && !head) {
-      request.resume();
-      response.setHeader('Allow', 'GET, HEAD');
-      return reply(response, 405, 'method_not_allowed', head);
-    }
-    const target = request.url ?? '';
-    if (!target.startsWith('/') || target.startsWith('//') || target.includes('#')) {
-      return reply(response, 400, 'bad_request', head);
-    }
-    let pathname;
-    try {
-      pathname = decodeURIComponent(target.split('?')[0]);
-    } catch {
-      return reply(response, 400, 'bad_request', head);
-    }
-    const segments = pathname.split('/');
-    if (pathname.includes('\u0000') || pathname.includes('\\')
-      || segments.some((part) => part === '..' || part === '.')) {
-      return reply(response, 400, 'bad_request', head);
-    }
-    if (pathname === '/healthz' || pathname === '/readyz') {
-      const healthy = pathname === '/healthz' || (ready && !stopping);
-      return reply(response, healthy ? 200 : 503, JSON.stringify({
-        ok: healthy, service: 'original-lockstep',
-      }), head, 'application/json; charset=utf-8');
-    }
-    if (stopping) return reply(response, 503, 'shutting_down', head);
-    if (segments.some((part) => part.startsWith('.'))) return reply(response, 403, 'forbidden', head);
-    const candidate = path.resolve(canonicalRoot, `.${pathname === '/' ? '/index.html' : pathname}`);
-    if (!within(canonicalRoot, candidate)) return reply(response, 403, 'forbidden', head);
-    try {
-      const file = await realpath(candidate);
-      if (!within(canonicalRoot, file)) return reply(response, 403, 'forbidden', head);
-      const info = await stat(file);
-      if (!info.isFile()) return reply(response, 404, 'not_found', head);
-      response.writeHead(200, {
-        'Content-Type': MIME.get(path.extname(file).toLowerCase()) ?? 'application/octet-stream',
-        'Content-Length': info.size,
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-      });
-      if (head) return response.end();
-      await pipeline(createReadStream(file), response);
-    } catch (error) {
-      if (response.headersSent || response.destroyed) {
-        response.destroy();
-        return;
-      }
-      const status = ['ENOENT', 'ENOTDIR'].includes(error.code) ? 404 : error.code === 'EACCES' ? 403 : 500;
-      reply(response, status, status === 404 ? 'not_found' : status === 403 ? 'forbidden' : 'internal_error', head);
-    }
-  }
+  const handleHttp = createStaticHttpHandler({
+    getCanonicalRoot: () => canonicalRoot,
+    isReady: () => ready,
+    isStopping: () => stopping,
+  });
 
   const httpServer = http.createServer({ maxHeaderSize: 8192 }, (request, response) => {
     handleHttp(request, response).catch(() => {
@@ -1310,28 +1073,18 @@ export function createOriginalServer(options = {}) {
   httpServer.requestTimeout = 15000;
   httpServer.keepAliveTimeout = 5000;
   httpServer.maxRequestsPerSocket = 1000;
-  const wss = new WebSocketServer({ noServer: true, maxPayload: Math.max(config.maxPayloadBytes, CHECKPOINT_WIRE_BYTES), perMessageDeflate: false });
-
-  function rejectUpgrade(socket, status, label) {
-    socket.end(`HTTP/1.1 ${status} ${label}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-  }
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: Math.max(config.maxPayloadBytes, CHECKPOINT_WIRE_BYTES),
+    perMessageDeflate: false,
+  });
 
   httpServer.on('upgrade', (request, socket, head) => {
     socket.on('error', () => {});
     if (stopping || !ready) return rejectUpgrade(socket, 503, 'Unavailable');
     if (request.url !== '/original-ws') return rejectUpgrade(socket, 404, 'Not Found');
-    if (request.headers.origin !== undefined) {
-      try {
-        const origin = new URL(request.headers.origin);
-        if (!['http:', 'https:'].includes(origin.protocol)
-          || origin.username || origin.password || origin.pathname !== '/'
-          || origin.search || origin.hash
-          || origin.host.toLowerCase() !== String(request.headers.host ?? '').toLowerCase()) {
-          return rejectUpgrade(socket, 403, 'Forbidden');
-        }
-      } catch {
-        return rejectUpgrade(socket, 403, 'Forbidden');
-      }
+    if (!isAllowedUpgradeOrigin(request.headers.origin, request.headers.host)) {
+      return rejectUpgrade(socket, 403, 'Forbidden');
     }
     if (peers.size >= config.maxConnections) return rejectUpgrade(socket, 429, 'Too Many Requests');
     wss.handleUpgrade(request, socket, head, (ws) => wss.emit('connection', ws, request));
@@ -1340,7 +1093,8 @@ export function createOriginalServer(options = {}) {
   wss.on('connection', (ws, request) => {
     const now = performance.now();
     const peer = {
-      ws, remoteAddress: remoteAddress(request), room: null, slot: 0, lastSequence: -1, lastAckTick: 0, completed: false, rejected: false, retiredClosing: false,
+      ws, remoteAddress: remoteAddress(request), room: null, slot: 0, lastSequence: -1, lastAckTick: 0,
+      completed: false, rejected: false, retiredClosing: false,
       catchingUp: false, catchupReady: false, catchupSentTick: 0, catchupTimer: undefined,
       replayBatchMax: 0, replayBatch: 0,
       catchupBarrierTimer: undefined, catchupAbsoluteTimer: undefined,
@@ -1361,6 +1115,7 @@ export function createOriginalServer(options = {}) {
     ws.on('error', () => failPeer(peer, 'protocol_error'));
     ws.on('close', (code) => {
       clearTimeout(peer.closeTimer);
+      peer.closeTimer = undefined;
       clearCatchupTimers(peer);
       peers.delete(peer);
       failPeer(peer, 'peer_disconnected');
@@ -1375,7 +1130,7 @@ export function createOriginalServer(options = {}) {
     catch { failed(); }
   }
 
-  const housekeeping = setInterval(() => {
+  function runHousekeeping() {
     const now = performance.now();
     for (const room of rooms.values()) {
       const expired = expirationReason(room, now);
@@ -1385,18 +1140,13 @@ export function createOriginalServer(options = {}) {
       if (peer.retiredClosing) continue;
       if (!peer.room && peer.browseHash) {
         if (now >= peer.browseUntil && peer.ws.readyState === WebSocket.OPEN) {
-          peer.rejected = true;
-          peer.ws.close(1000, 'list_timeout');
-          peer.closeTimer = setTimeout(() => peer.ws.terminate(), config.shutdownGraceMs);
-          peer.closeTimer.unref();
+          closePeerGracefully(peer, 1000, 'list_timeout', { markRejected: true });
         }
         continue;
       }
       if (!peer.room && peer.completed) {
         if (now - peer.unboundSince >= config.lobbyTtlMs && peer.ws.readyState === WebSocket.OPEN) {
-          peer.ws.close(1000, 'completed');
-          peer.closeTimer = setTimeout(() => peer.ws.terminate(), config.shutdownGraceMs);
-          peer.closeTimer.unref();
+          closePeerGracefully(peer, 1000, 'completed', { retire: true });
         }
         continue;
       }
@@ -1404,10 +1154,9 @@ export function createOriginalServer(options = {}) {
         reject(peer, 'authentication_timeout');
       }
     }
-  }, config.housekeepingMs);
-  housekeeping.unref();
+  }
 
-  const heartbeat = setInterval(() => {
+  function runHeartbeat() {
     for (const peer of peers) {
       if (peer.rejected || peer.ws.readyState !== WebSocket.OPEN) continue;
       if (!peer.alive) {
@@ -1417,8 +1166,7 @@ export function createOriginalServer(options = {}) {
       peer.alive = false;
       pingPeer(peer);
     }
-  }, config.heartbeatMs);
-  heartbeat.unref();
+  }
 
   async function listen() {
     if (started || stopping) throw new Error('Server already started or closed');
@@ -1434,6 +1182,10 @@ export function createOriginalServer(options = {}) {
       httpServer.once('listening', onListening);
       httpServer.listen({ host: config.host, port: config.port });
     });
+    housekeeping = setInterval(runHousekeeping, config.housekeepingMs);
+    housekeeping.unref();
+    heartbeat = setInterval(runHeartbeat, config.heartbeatMs);
+    heartbeat.unref();
     telemetry.start(httpServer.address());
     return httpServer.address();
   }
@@ -1444,6 +1196,8 @@ export function createOriginalServer(options = {}) {
     ready = false;
     clearInterval(housekeeping);
     clearInterval(heartbeat);
+    housekeeping = undefined;
+    heartbeat = undefined;
     for (const room of rooms.values()) endRoom(room, 'server_shutdown');
     closePromise = (async () => {
       const wsClosed = new Promise((resolve) => wss.close(() => resolve()));
@@ -1472,6 +1226,6 @@ export function createOriginalServer(options = {}) {
     stats: () => ({ rooms: rooms.size, connections: peers.size, closing: stopping }),
     catchupStats: () => ({ ...catchupCounters }),
     consoleCommand: (command) => telemetry.report(command),
+    recordDroppedLogs: (count) => telemetry.recordDrop(count),
   };
 }
-

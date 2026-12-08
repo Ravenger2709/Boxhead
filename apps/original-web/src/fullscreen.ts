@@ -9,7 +9,12 @@ export function mountFullscreen(shell: HTMLElement, stage: HTMLElement, button: 
     button.setAttribute('aria-pressed', String(active));
     button.disabled = pending || !document.fullscreenEnabled;
   };
-  document.addEventListener('fullscreenchange', () => { update(); stage.focus(); });
+  const focusStage = (): void => {
+    const active = document.activeElement;
+    if (active instanceof Element && active.closest('input, textarea, select, [contenteditable="true"]')) return;
+    stage.focus();
+  };
+  document.addEventListener('fullscreenchange', () => { update(); focusStage(); });
   button.addEventListener('click', async () => {
     if (pending) return;
     pending = true;
@@ -23,7 +28,7 @@ export function mountFullscreen(shell: HTMLElement, stage: HTMLElement, button: 
     } finally {
       pending = false;
       update();
-      stage.focus();
+      focusStage();
     }
   });
   if (!document.fullscreenEnabled) message.textContent = 'Fullscreen mode is not available in this browser.';

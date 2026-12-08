@@ -300,18 +300,24 @@ export class OriginalRuffleHost {
     if (!muted) {
       const saved = this.replayAudio;
       this.replayAudio = null;
-      if (saved && this.player === saved.player && saved.player.isConnected) saved.api.volume = saved.volume;
+      if (saved && this.player === saved.player && saved.player.isConnected) {
+        try { saved.api.volume = saved.volume; } catch { /* Disposed or crashed Ruffle instance. */ }
+      }
       return;
     }
     if (this.replayAudio) return;
     const player = this.player;
-    const api = player?.ruffle?.();
-    const volume = api?.volume;
-    // The bundled Ruffle public API exposes volume without pausing the VM.
-    // Preserve the current user value, including an already muted player.
-    if (!player || !api || typeof volume !== 'number' || !Number.isFinite(volume)) return;
-    this.replayAudio = { player, api, volume };
-    api.volume = 0;
+    try {
+      const api = player?.ruffle?.();
+      const volume = api?.volume;
+      // The bundled Ruffle public API exposes volume without pausing the VM.
+      // Preserve the current user value, including an already muted player.
+      if (!player || !api || typeof volume !== 'number' || !Number.isFinite(volume)) return;
+      this.replayAudio = { player, api, volume };
+      api.volume = 0;
+    } catch {
+      this.replayAudio = null;
+    }
   }
 
   destroy(): void {

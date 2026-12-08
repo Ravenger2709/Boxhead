@@ -4,6 +4,10 @@ import { readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { advanceOriginalFrameDeadline } from '../../apps/original-server/frame-pacer.mjs';
+import {
+  ACTION_BITS, ACTION_MASK, COMPLETIONS, MAX_SEQUENCE, exactKeys, matchesReplayAck,
+} from '../../apps/original-server/protocol.mjs';
+import { clearLiveInput, clearSlotInput, sampleInput } from '../../apps/original-server/input-sampler.mjs';
 import { restorePeerDisconnectClosingSource } from './fixtures/peer-disconnect-source.mjs';
 
 const source = await readFile(new URL('../../apps/original-server/service.mjs', import.meta.url), 'utf8');
@@ -36,47 +40,34 @@ function declaration(name, indent = '  ') {
   return source.slice(at, end + endMarker.length);
 }
 
-function constant(name) {
-  const found = source.match(new RegExp(`^const ${name} = .+;$`, 'gm'));
-  assert.equal(found?.length, 1, `Missing actual constant ${name}`);
-  return found[0];
-}
-
-const ackStart = source.indexOf("      case 'ack': {");
-const ackEnd = source.indexOf('\n      default:', ackStart);
-assert.ok(ackStart > 0 && ackEnd > ackStart);
-const ackCase = source.slice(ackStart, ackEnd);
-
-// Execute the production scheduler, sampler, ACK branch and join/retirement
+// Execute the production scheduler, sampler, ACK handler and join/retirement
 // functions with controlled outer dependencies. No second pacing algorithm or
 // test-only service option replaces the function under test. The existing real
 // WebSocket suite separately covers transport, input and protocol integration.
 const makeActualFunctions = new Function('deps', `
   'use strict';
   const { performance, setTimeout, clearTimeout, config, send, telemetry,
-    advanceOriginalFrameDeadline } = deps;
-  const WebSocket = { OPEN: 1 };
+    advanceOriginalFrameDeadline, COMPLETIONS, ACTION_BITS, ACTION_MASK,
+    MAX_SEQUENCE, exactKeys, matchesReplayAck, clearLiveInput, clearSlotInput,
+    sampleInput } = deps;
+  const WebSocket = { OPEN: 1, CLOSED: 3 };
   const rooms = new Map();
   const catchupCounters = { maximumBarrierMs: 0, barriers: 0, failed: 0,
     completed: 0, historyCapped: 0, verifiedReplayFrames: 0 };
   const refreshDirectory = () => {};
   const reject = (peer, code) => deps.rejections.push({ peer, code });
-  const departedAck = Object.freeze({ departed: true });
-  ${['COMPLETIONS', 'ACTION_BITS', 'ACTION_MASK', 'MAX_SEQUENCE'].map(constant).join('\n')}
-  ${declaration('exactKeys', '')}
-  ${['finishJoinBarrier', 'clearCatchupTimers', 'clearCheckpoint', 'clearLiveInput',
-    'beginJoinBarrier', 'reportJoinProgress', 'cancelCatchup', 'armCatchupTimeout',
-    'pumpCatchup', 'retireRoom', 'endRoom', 'completeRoom', 'armAckTimeout',
-    'missingAckSlots', 'beginNetworkRecovery', 'expireNetworkRecovery', 'finishNetworkRecovery',
-    'failPeer', 'departGuest', 'drainAcknowledgedFrames',
-    'sampleInput', 'scheduleFrame', 'matchesReplayAck'].map((name) => declaration(name)).join('\n')}
+  const DEPARTED_ACK = Object.freeze({ departed: true });
+  ${['closePeerGracefully', 'resetPeerMembership', 'finishJoinBarrier', 'clearCatchupTimers',
+    'clearCheckpoint', 'beginJoinBarrier', 'reportJoinProgress', 'cancelCatchup',
+    'armCatchupTimeout', 'pumpCatchup', 'retireRoom', 'endRoom', 'completeRoom',
+    'armAckTimeout', 'missingAckSlots', 'beginNetworkRecovery', 'expireNetworkRecovery',
+    'finishNetworkRecovery', 'failPeer', 'departGuest', 'drainAcknowledgedFrames',
+    'scheduleFrame', 'handleAck'].map((name) => declaration(name)).join('\n')}
   function acknowledge(peer, message) {
     const now = performance.now();
     const replayAck = matchesReplayAck(peer, message);
-    switch (message.type) {
-      ${ackCase}
-      default: throw new Error('Fixture accepts only actual ACK messages');
-    }
+    if (message.type !== 'ack') throw new Error('Fixture accepts only actual ACK messages');
+    return handleAck(peer, message, now, replayAck);
   }
   return { scheduleFrame, acknowledge, beginJoinBarrier, pumpCatchup, cancelCatchup,
     endRoom, rooms, catchupCounters };
@@ -104,6 +95,8 @@ function fixture({ frameMs = 40, start = 0, maxInFlightFrames = 2, catchingUp = 
   const api = makeActualFunctions({
     performance: { now: () => now }, setTimeout, clearTimeout,
     advanceOriginalFrameDeadline, rejections,
+    COMPLETIONS, ACTION_BITS, ACTION_MASK, MAX_SEQUENCE,
+    exactKeys, matchesReplayAck, clearLiveInput, clearSlotInput, sampleInput,
     config: { maxInFlightFrames, inputTimeoutMs, ackTimeoutMs, ackRecoveryTimeoutMs,
       initialReplayAckTimeoutMs: 30000, shutdownGraceMs: 300, maxCatchupBarrierMs: 1500,
       maxReplayInFlightFrames: 128, maxHistoryFrames: 120000 },
@@ -372,6 +365,21 @@ test('partial ACKs cannot renew soft or hard recovery deadlines of the actual ol
   assert.equal(h.room.pending.size, 0);
   assert.equal(h.room.frameTimer, undefined);
   assert.ok(h.sent.some(({ message }) => message.type === 'paused' && message.reason === 'ack_timeout'));
+});
+
+test('an early ackTimer callback re-arms without exceeding ackRecoveryTimeoutMs', () => {
+  const h = fixture({ maxInFlightFrames: 1, ackTimeoutMs: 100, ackRecoveryTimeoutMs: 500 });
+  h.schedule(); h.fireFrame(10);
+  const firstTimer = h.room.ackTimer;
+  // Simulate libuv firing 0.5 ms early before sentAt + ackTimeoutMs (110).
+  h.fire(firstTimer, 109.5);
+  assert.equal(h.room.networkRecovery, null);
+  assert.equal(h.sent.some(({ message }) => message.type === 'network_status'), false);
+  assert.notEqual(h.room.ackTimer, firstTimer);
+  h.fire(h.room.ackTimer, 110);
+  const waiting = h.sent.find(({ message }) => message.type === 'network_status')?.message;
+  assert.ok(waiting && waiting.state === 'waiting');
+  assert.ok(waiting.timeoutMs > 0 && waiting.timeoutMs <= 500);
 });
 
 test('input expiry uses actual elapsed time even when the emission deadline is old', () => {
