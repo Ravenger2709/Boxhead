@@ -3,7 +3,7 @@ import { CheckpointReceiver, packCheckpoint } from './checkpoint';
 import { yieldAfterOriginalPaint } from './staged-step-scheduler';
 import {
   ClientError, DEFAULT_REPLAY_BATCH_FRAMES, isHash, isMask, parseServerMessage, publicError,
-  type ConnectionIntent, type JoinedMessage, type Slot, type PrepareMessage, type JoinFailedMessage, type JoinSyncMessage, type NetworkStatusMessage, type FrameMessage, type ServerMessage,
+  type CheckpointMessage, type ConnectionIntent, type JoinedMessage, type Slot, type PrepareMessage, type JoinFailedMessage, type JoinSyncMessage, type NetworkStatusMessage, type FrameMessage, type ServerMessage,
 } from './protocol';
 
 export type Phase = 'joining' | 'waiting' | 'preparing' | 'ready' | 'replaying' | 'running' | 'completing' | 'completed' | 'failed' | 'closed';
@@ -129,329 +129,383 @@ export class OriginalSession {
   async receive(raw: unknown): Promise<void> {
     if (this.phase === 'closed' || this.phase === 'failed' || this.phase === 'completed') return;
     try {
-      const message = parseServerMessage(raw);
-      const receivedAt = this.now();
-      // Fatal messages and parse failures cancel work immediately, even while
-      // the single native owner is yielding. Other controls keep wire order.
-      if (message.type === 'error' || message.type === 'paused') {
-        this.fail(message.type === 'paused'
-          ? 'The server stopped synchronization. The game has stopped; create or join a room again.'
-          : 'The server rejected the request or detected a synchronization error. The game has stopped.');
-        return;
-      }
-      if (this.phase === 'replaying' || this.replayDraining || this.supportsLiveStaging()) {
-        return this.enqueueReplay(message, receivedAt);
-      }
-      return this.receiveMessage(message, receivedAt);
+      return this.dispatchParsed(parseServerMessage(raw));
     } catch (error) { this.fail(publicError(error)); }
+  }
+
+  async receiveParsed(message: ServerMessage): Promise<void> {
+    if (this.phase === 'closed' || this.phase === 'failed' || this.phase === 'completed') return;
+    try {
+      return this.dispatchParsed(message);
+    } catch (error) { this.fail(publicError(error)); }
+  }
+
+  private dispatchParsed(message: ServerMessage): Promise<void> {
+    const receivedAt = this.now();
+    // Fatal messages and parse failures cancel work immediately, even while
+    // the single native owner is yielding. Other controls keep wire order.
+    if (message.type === 'error' || message.type === 'paused') {
+      this.fail(message.type === 'paused'
+        ? 'The server stopped synchronization. The game has stopped; create or join a room again.'
+        : 'The server rejected the request or detected a synchronization error. The game has stopped.');
+      return Promise.resolve();
+    }
+    if (this.phase === 'replaying' || this.replayDraining || this.supportsLiveStaging()) {
+      return this.enqueueReplay(message, receivedAt);
+    }
+    return this.receiveMessage(message, receivedAt);
   }
 
   private async receiveMessage(message: ServerMessage, receivedAt: number): Promise<void> {
     try {
-      if (message.type === 'checkpoint_request') {
-        if (this.joinedMessage?.slot !== 1 || !['ready', 'running'].includes(this.phase) || this.livePlayers !== 1
-          || !this.checkpointSupported || this.checkpointRequest) throw new ClientError('Unexpected host world snapshot request.');
-        this.checkpointRequest = { id: message.id, minimumTick: message.minimumTick, capturing: false, chunks: null, nextChunk: 0 };
-        this.captureRequestedCheckpoint();
-        return;
-      }
-      if (message.type === 'checkpoint_cancel') {
-        if (this.joinedMessage?.slot !== 1 || this.checkpointRequest?.id !== message.id) {
-          throw new ClientError('Unexpected world snapshot cancellation.');
-        }
-        this.checkpointRequest = null;
-        return;
-      }
-      if (message.type === 'checkpoint_credit') {
-        const request = this.checkpointRequest;
-        if (this.joinedMessage?.slot !== 1 || !request || request.id !== message.id || !request.chunks
-          || message.index !== request.nextChunk || message.index > request.chunks.length) {
-          throw new ClientError('The host snapshot transfer is out of sequence.');
-        }
-        if (message.index === request.chunks.length) {
-          request.chunks = null;
-          this.transport.send({ type: 'checkpoint_end', id: request.id });
-        } else {
-          request.nextChunk++;
-          this.transport.send({ type: 'checkpoint_chunk', id: request.id, index: message.index, data: request.chunks[message.index] });
-        }
-        return;
-      }
-      if (message.type === 'checkpoint_wait') {
-        if (this.phase !== 'replaying' || this.joinedMessage?.slot !== 2 || this.tick !== 0
-          || !this.checkpointSupported || this.checkpointWait) throw new ClientError('Unexpected world transfer start.');
-        this.checkpointWait = { id: message.id, deadline: receivedAt + message.timeoutMs, receiver: null };
-        return;
-      }
-      if (message.type === 'checkpoint_fallback') {
-        if (this.phase !== 'replaying' || this.tick !== 0 || this.checkpointWait?.id !== message.id
-          || this.checkpointWait.receiver) throw new ClientError('Cannot replay history after world import has started.');
-        this.checkpointWait = null;
-        this.progress = this.now();
-        return;
-      }
-      if (message.type === 'checkpoint_begin' || message.type === 'checkpoint_chunk' || message.type === 'checkpoint_end') {
-        const waiting = this.checkpointWait;
-        if (this.phase !== 'replaying' || this.joinedMessage?.slot !== 2 || this.tick !== 0
-          || !waiting || waiting.id !== message.id || this.now() > waiting.deadline) {
-          throw new ClientError('A world snapshot arrived outside the agreed transfer.');
-        }
-        if (message.type === 'checkpoint_begin') {
-          if (waiting.receiver) throw new ClientError('Duplicate world snapshot start.');
-          waiting.receiver = new CheckpointReceiver(message);
-        } else if (message.type === 'checkpoint_chunk') {
-          if (!waiting.receiver) throw new ClientError('A snapshot chunk arrived before its header.');
-          waiting.receiver.add(message.index, message.data);
-        } else {
-          const receiver = waiting.receiver;
-          if (!receiver || !this.bridge.importCheckpoint) throw new ClientError('Native world import is unavailable.');
-          const payload = await receiver.unpack(this.abort.signal);
-          if (this.abort.signal.aborted) return;
-          this.requireCheckpointWorkTime(waiting.deadline);
-          // Unpacking an already buffered stream can finish in microtasks.
-          // Give the browser a task boundary before entering the indivisible
-          // native import/readback transaction, retaining this FIFO owner.
-          await this.yieldReplayTask();
-          if (this.abort.signal.aborted) return;
-          if (this.phase !== 'replaying' || this.tick !== 0 || this.checkpointWait !== waiting
-            || waiting.receiver !== receiver) {
-            throw new ClientError('The world transfer changed before native import.');
+      switch (message.type) {
+        case 'checkpoint_request':
+        case 'checkpoint_cancel':
+        case 'checkpoint_credit':
+        case 'checkpoint_wait':
+        case 'checkpoint_fallback':
+        case 'checkpoint_begin':
+        case 'checkpoint_chunk':
+        case 'checkpoint_end':
+          await this.handleCheckpointMessage(message, receivedAt);
+          return;
+        case 'rooms':
+          // A subscribed discovery socket may have an update already in flight
+          // while its join request is being processed. It is not a gameplay frame.
+          if (this.phase === 'joining' && this.intent.type === 'join_open') return;
+          throw new ClientError('A room list arrived during an active game.');
+        case 'join_failed':
+          this.handleJoinFailed(message);
+          return;
+        case 'joined':
+          this.handleJoined(message);
+          return;
+        case 'peer':
+          if ((!['waiting', 'ready', 'running'].includes(this.phase) && !(this.phase === 'completing' && this.networkWaiting)) ||
+              this.joinedMessage?.slot !== 1) {
+            throw new ClientError('Unexpected player notification.');
           }
-          this.requireCheckpointWorkTime(waiting.deadline);
-          const result = readStep(this.bridge.importCheckpoint(payload, receiver.header.tick, receiver.header.digest));
-          if (this.abort.signal.aborted) return;
-          this.requireCheckpointWorkTime(waiting.deadline);
-          if (result.tick !== receiver.header.tick
-            || result.digest !== receiver.header.digest || result.complete) throw new ClientError('The restored native world was not confirmed.');
-          this.tick = result.tick;
-          this.progress = this.now();
-          this.checkpointWait = null;
-          // This is an explicit restored-state attestation. No ACK is fabricated
-          // for pre-checkpoint frames which this guest has never executed.
-          this.transport.send({ type: 'checkpoint_applied', id: message.id, tick: result.tick,
-            digest: result.digest, sha256: receiver.header.sha256 });
-          if (this.abort.signal.aborted) return;
-          this.events.replaying?.(this.tick);
-          if (this.abort.signal.aborted) return;
-          // Attestation follows complete native verification. Tail frames or
-          // controls may already be queued, but cannot share this import task.
-          await this.yieldReplayTask();
-          if (this.abort.signal.aborted) return;
-          this.replaySliceStartedAt = this.workNow();
-          this.replaySliceFrames = 0;
-        }
-        return;
-      }
-      if (message.type === 'rooms') {
-        // A subscribed discovery socket may have an update already in flight
-        // while its join request is being processed. It is not a gameplay frame.
-        if (this.phase === 'joining' && this.intent.type === 'join_open') return;
-        throw new ClientError('A room list arrived during an active game.');
-      }
-      if (message.type === 'join_failed') {
-        if (this.phase !== 'joining' || this.intent.type !== 'join_open' || message.room !== this.intent.room) {
-          throw new ClientError('Unexpected room join rejection.');
-        }
-        // A room can disappear between the displayed list and a real click.
-        // Keep this same socket subscribed so the player can select another.
-        this.phase = 'closed';
-        this.abort.abort();
-        this.events.joinFailed?.(message);
-        return;
-      }
-      if (message.type === 'joined') {
-        const expectedSlot = this.intent.type === 'create' ? 1 : 2;
-        if (this.phase !== 'joining' || message.slot !== expectedSlot ||
-            (this.intent.type === 'join' && message.room !== this.intent.invitation.room)) {
-          throw new ClientError('The server assigned an invalid room or slot, or repeated joined.');
-        }
-        if (this.intent.type === 'join_open' && message.room !== this.intent.room) {
-          throw new ClientError('The server joined a different public room.');
-        }
-        this.joinedMessage = message;
-        this.phase = 'waiting';
-        this.progress = this.now();
-        this.events.joined(message);
-        if (this.intent.type === 'create' && this.intent.dropIn) this.start();
-        return;
-      }
-      if (message.type === 'peer') {
-        if ((!['waiting', 'ready', 'running'].includes(this.phase) && !(this.phase === 'completing' && this.networkWaiting)) ||
-            this.joinedMessage?.slot !== 1) {
-          throw new ClientError('Unexpected player notification.');
-        }
-        this.events.peer?.(message.connected);
-        return;
-      }
-      if (message.type === 'network_status') {
-        // At startup a prepared peer can still be waiting for its first frame.
-        // The reported tick is server verification, never local advancement.
-        if (!this.joinedMessage || !['ready', 'running', 'completing'].includes(this.phase) ||
-            this.synchronization || message.tick > this.tick || this.tick - message.tick > LIVE_PENDING_FRAMES) {
-          throw new ClientError('Unexpected network recovery point.');
-        }
-        this.requireNetworkTime();
-        const waiting = this.networkWaiting;
-        if (message.state === 'waiting') {
-          if (waiting && message.tick < waiting.tick) throw new ClientError('Network verification moved backwards.');
-          if (!waiting) this.release();
-          if (this.abort.signal.aborted) return;
-          this.mask = 0;
-          this.networkWaiting = { tick: message.tick,
-            // Repeated notices or partial ACKs cannot renew the first deadline.
-            deadline: Math.min(waiting?.deadline ?? Infinity,
-              receivedAt + Math.min(message.timeoutMs, NETWORK_WAIT_LIMIT_MS)) };
-          this.requireNetworkTime();
-        } else {
-          if (!waiting || message.tick < waiting.tick) throw new ClientError('Unexpected network recovery confirmation.');
-          this.networkWaiting = null;
-          this.mask = 0;
-          // A control message does not count as native progress or renew idle.
-        }
-        this.events.networkStatus?.(message);
-        return;
-      }
-      if (message.type === 'join_sync') {
-        if (this.networkWaiting) throw new ClientError('A join crossed the network recovery boundary.');
-        const slot = this.joinedMessage?.slot;
-        // A terminal native frame may have left one later issued frame in
-        // flight. We deliberately ignore that frame, so a pause announced
-        // against the server's issued tip can exceed our terminal native tick.
-        // Keep waiting for its verified completion; never resume or extend it.
-        if (slot === 1 && this.phase === 'completing' && this.terminal &&
-            (this.initialPlayers === 1 || this.membershipVersion === 2) && this.livePlayers === 1 && message.tick >= this.tick) return;
-        const hostCanWait = slot === 1 && ['ready', 'running', 'completing'].includes(this.phase);
-        if (!slot || (this.initialPlayers !== 1 && this.membershipVersion !== 2) ||
-            (this.livePlayers !== 1 && !(slot === 2 && this.phase === 'replaying' && this.membershipVersion > 0)) ||
-            !(hostCanWait || (slot === 2 && this.phase === 'replaying'))) {
-          throw new ClientError('Unexpected second-player synchronization.');
-        }
-        if (message.state === 'paused') {
-          if (this.synchronization || message.tick < this.tick || message.verified > this.tick ||
-              (slot === 1 && message.tick !== this.tick)) {
-            throw new ClientError('The server changed the synchronization point or repeated its start.');
-          }
-          this.synchronization = { tick: message.tick, verified: message.verified,
-            deadline: receivedAt + message.timeoutMs,
-            workFinishedAt: slot === 2 && message.tick === this.tick ? this.progress : null };
-          // No held movement or queued action may survive a deliberate pause.
-          // The server independently clears its input state at the same boundary.
-          this.mask = 0;
-        } else {
-          const sync = this.synchronization;
-          const deliveryGrace = slot === 1 ? HOST_RESUME_GRACE_MS
-            : message.state === 'progress' && message.verified === sync?.tick ? this.guestFinalControlGrace() : 0;
-          if (!sync || message.tick !== sync.tick ||
-              this.now() > sync.deadline + deliveryGrace) {
-            throw new ClientError('Synchronization continued outside the agreed point or time limit.');
-          }
-          if (message.state === 'progress') {
-            if (message.verified < sync.verified || message.verified > this.tick) {
-              throw new ClientError('The server reported unconfirmed join progress.');
-            }
-            sync.verified = message.verified;
-            // Progress does not move the fixed deadline or count as native work.
-          } else {
-            if (slot !== 1 || message.tick !== this.tick) {
-              throw new ClientError('Only the paused host can resume this world.');
-            }
-            this.synchronization = null;
-            this.mask = 0;
-            this.progress = this.now();
-          }
-        }
-        this.events.joinSync?.(message, slot);
-        return;
-      }
-      if (message.type === 'prepare') {
-        if (this.phase !== 'waiting' || !this.joinedMessage || message.swfHash !== this.swfHash) {
-          throw new ClientError('Invalid prepare order or mismatched SWF SHA256.');
-        }
-        this.phase = 'preparing';
-        this.initialPlayers = message.initialPlayers ?? 2;
-        this.livePlayers = this.initialPlayers;
-        this.membershipVersion = message.membershipVersion ?? 0;
-        this.replay = message.replay === true;
-        if (this.replay && this.joinedMessage.slot !== 2) throw new ClientError('The host cannot replay guest history.');
-        this.progress = this.now();
-        this.events.preparing(message);
-        await this.bridge.prepare(message, this.abort.signal, this.joinedMessage.slot);
-        if (this.abort.signal.aborted || this.phase !== 'preparing') return;
-        this.phase = this.replay ? 'replaying' : 'ready';
-        this.progress = this.now();
-        this.replayBatch = this.replay ? Math.min(message.replayBatchExtendedMax ?? message.replayBatchMax ?? 0, DEFAULT_REPLAY_BATCH_FRAMES) : 0;
-        this.replayDeadline = this.replay ? this.progress + REPLAY_WORK_LIMIT_MS : null;
-        const checkpointVersion = this.membershipVersion === 2 ? 2 : 1;
-        this.checkpointSupported = this.bridge.supportsCheckpoint?.() === true
-          && (!this.replay || message.checkpointVersion === checkpointVersion);
-        this.transport.send({ type: 'ready', ...(this.replayBatch ? { replayBatch: this.replayBatch } : {}),
-          ...(this.checkpointSupported ? { checkpointVersion } : {}) });
-        this.events.prepared(this.joinedMessage.slot);
-        if (this.replay) this.events.replaying?.(0);
-        return;
-      }
-      if (message.type === 'caught_up') {
-        if (this.phase !== 'replaying' || message.tick !== this.tick || this.joinedMessage?.slot !== 2 || this.livePlayers !== 1) {
-          throw new ClientError('The server confirmed unverified match history.');
-        }
-        const now = this.now();
-        const grace = this.guestFinalControlGrace();
-        if (this.replayDeadline === null || now > this.replayDeadline + grace) {
-          throw new ClientError('The server confirmed a join after the absolute replay deadline.');
-        }
-        if (this.synchronization && (message.tick !== this.synchronization.tick ||
-            now > this.synchronization.deadline + grace)) {
-          throw new ClientError('The server confirmed a join outside the agreed synchronization.');
-        }
-        if (this.membershipVersion > 0) {
-          if (!this.bridge.finishReplay) throw new ClientError('The native bridge does not support completing the membership replay.');
-          this.bridge.finishReplay(message.tick);
-        }
-        this.synchronization = null;
-        this.phase = 'running';
-        this.replayDeadline = null;
-        this.replayBatch = 0;
-        this.awaitingGuestSpawn = true;
-        this.progress = this.now();
-        return;
-      }
-      if (message.type === 'replay_frames') {
-        if (this.phase !== 'replaying' || this.joinedMessage?.slot !== 2 || !this.replay ||
-            (this.initialPlayers !== 1 && this.membershipVersion !== 2) || this.replayBatch < 1 ||
-            message.frames.length > this.replayBatch || message.frames[0].tick !== this.tick + 1 ||
-            (this.synchronization && message.frames[message.frames.length - 1].tick > this.synchronization.tick)) {
-          throw new ClientError('A replay batch arrived without negotiation or out of sequence. ACK was not sent.');
-        }
-        // Validate the entire packet before its first native frame. The
-        // shared owner budget also covers already queued packet boundaries.
-        let roster = this.livePlayers;
-        for (const frame of message.frames) {
-          if ((frame.leave && (this.membershipVersion === 0 || roster !== 2 || frame.p2 !== 0)) ||
-              (frame.join && roster !== 1) || (roster === 1 && !frame.join && frame.p2 !== 0)) {
-            throw new ClientError('The replay batch contains an unsupported membership change. ACK was not sent.');
-          }
-          if (frame.join) roster = 2;
-          if (frame.leave) roster = 1;
-        }
-        await this.receiveReplayFrames(message.frames);
-        return;
-      }
-      if (message.type === 'frame') {
-        if (this.phase === 'replaying') await this.receiveReplayFrames([message]);
-        else if (this.supportsLiveStaging()) await this.receiveLiveFrame(message);
-        else this.receiveFrame(message);
-        return;
-      }
-      if (message.type === 'completed') {
-        if (this.phase !== 'completing' || message.tick !== this.tick || message.complete !== this.terminal) {
-          throw new ClientError('Server completion differs from the original game result.');
-        }
-        this.phase = 'completed';
-        this.synchronization = null;
-        this.clearNetworkWaiting();
-        this.events.completed?.(message.tick, message.complete);
+          this.events.peer?.(message.connected);
+          return;
+        case 'network_status':
+          this.handleNetworkStatus(message, receivedAt);
+          return;
+        case 'join_sync':
+          this.handleJoinSync(message, receivedAt);
+          return;
+        case 'prepare':
+          await this.handlePrepare(message);
+          return;
+        case 'caught_up':
+          this.handleCaughtUp(message.tick);
+          return;
+        case 'replay_frames':
+          await this.handleReplayFrames(message.frames);
+          return;
+        case 'frame':
+          if (this.phase === 'replaying') await this.receiveReplayFrames([message]);
+          else if (this.supportsLiveStaging()) await this.receiveLiveFrame(message);
+          else this.receiveFrame(message);
+          return;
+        case 'completed':
+          this.handleCompleted(message.tick, message.complete);
+          return;
       }
     } catch (error) { this.fail(publicError(error)); }
+  }
+
+  private async handleCheckpointMessage(message: CheckpointMessage, receivedAt: number): Promise<void> {
+    if (message.type === 'checkpoint_request') {
+      if (this.joinedMessage?.slot !== 1 || !['ready', 'running'].includes(this.phase) || this.livePlayers !== 1
+        || !this.checkpointSupported || this.checkpointRequest) throw new ClientError('Unexpected host world snapshot request.');
+      this.checkpointRequest = { id: message.id, minimumTick: message.minimumTick, capturing: false, chunks: null, nextChunk: 0 };
+      this.captureRequestedCheckpoint();
+      return;
+    }
+    if (message.type === 'checkpoint_cancel') {
+      if (this.joinedMessage?.slot !== 1 || this.checkpointRequest?.id !== message.id) {
+        throw new ClientError('Unexpected world snapshot cancellation.');
+      }
+      this.checkpointRequest = null;
+      return;
+    }
+    if (message.type === 'checkpoint_credit') {
+      const request = this.checkpointRequest;
+      if (this.joinedMessage?.slot !== 1 || !request || request.id !== message.id || !request.chunks
+        || message.index !== request.nextChunk || message.index > request.chunks.length) {
+        throw new ClientError('The host snapshot transfer is out of sequence.');
+      }
+      if (message.index === request.chunks.length) {
+        request.chunks = null;
+        this.transport.send({ type: 'checkpoint_end', id: request.id });
+      } else {
+        request.nextChunk++;
+        this.transport.send({ type: 'checkpoint_chunk', id: request.id, index: message.index, data: request.chunks[message.index] });
+      }
+      return;
+    }
+    if (message.type === 'checkpoint_wait') {
+      if (this.phase !== 'replaying' || this.joinedMessage?.slot !== 2 || this.tick !== 0
+        || !this.checkpointSupported || this.checkpointWait) throw new ClientError('Unexpected world transfer start.');
+      this.checkpointWait = { id: message.id, deadline: receivedAt + message.timeoutMs, receiver: null };
+      return;
+    }
+    if (message.type === 'checkpoint_fallback') {
+      if (this.phase !== 'replaying' || this.tick !== 0 || this.checkpointWait?.id !== message.id
+        || this.checkpointWait.receiver) throw new ClientError('Cannot replay history after world import has started.');
+      this.checkpointWait = null;
+      this.progress = this.now();
+      return;
+    }
+    const waiting = this.checkpointWait;
+    if (this.phase !== 'replaying' || this.joinedMessage?.slot !== 2 || this.tick !== 0
+      || !waiting || waiting.id !== message.id || this.now() > waiting.deadline) {
+      throw new ClientError('A world snapshot arrived outside the agreed transfer.');
+    }
+    if (message.type === 'checkpoint_begin') {
+      if (waiting.receiver) throw new ClientError('Duplicate world snapshot start.');
+      waiting.receiver = new CheckpointReceiver(message);
+      return;
+    }
+    if (message.type === 'checkpoint_chunk') {
+      if (!waiting.receiver) throw new ClientError('A snapshot chunk arrived before its header.');
+      waiting.receiver.add(message.index, message.data);
+      return;
+    }
+    const receiver = waiting.receiver;
+    if (!receiver || !this.bridge.importCheckpoint) throw new ClientError('Native world import is unavailable.');
+    const payload = await receiver.unpack(this.abort.signal);
+    if (this.abort.signal.aborted) return;
+    this.requireCheckpointWorkTime(waiting.deadline);
+    // Unpacking an already buffered stream can finish in microtasks.
+    // Give the browser a task boundary before entering the indivisible
+    // native import/readback transaction, retaining this FIFO owner.
+    await this.yieldReplayTask();
+    if (this.abort.signal.aborted) return;
+    if (this.phase !== 'replaying' || this.tick !== 0 || this.checkpointWait !== waiting
+      || waiting.receiver !== receiver) {
+      throw new ClientError('The world transfer changed before native import.');
+    }
+    this.requireCheckpointWorkTime(waiting.deadline);
+    const result = readStep(this.bridge.importCheckpoint(payload, receiver.header.tick, receiver.header.digest));
+    if (this.abort.signal.aborted) return;
+    this.requireCheckpointWorkTime(waiting.deadline);
+    if (result.tick !== receiver.header.tick
+      || result.digest !== receiver.header.digest || result.complete) throw new ClientError('The restored native world was not confirmed.');
+    this.tick = result.tick;
+    this.progress = this.now();
+    this.checkpointWait = null;
+    // This is an explicit restored-state attestation. No ACK is fabricated
+    // for pre-checkpoint frames which this guest has never executed.
+    this.transport.send({ type: 'checkpoint_applied', id: message.id, tick: result.tick,
+      digest: result.digest, sha256: receiver.header.sha256 });
+    if (this.abort.signal.aborted) return;
+    this.events.replaying?.(this.tick);
+    if (this.abort.signal.aborted) return;
+    // Attestation follows complete native verification. Tail frames or
+    // controls may already be queued, but cannot share this import task.
+    await this.yieldReplayTask();
+    if (this.abort.signal.aborted) return;
+    this.replaySliceStartedAt = this.workNow();
+    this.replaySliceFrames = 0;
+  }
+
+  private handleJoinFailed(message: JoinFailedMessage): void {
+    if (this.phase !== 'joining' || this.intent.type !== 'join_open' || message.room !== this.intent.room) {
+      throw new ClientError('Unexpected room join rejection.');
+    }
+    // A room can disappear between the displayed list and a real click.
+    // Keep this same socket subscribed so the player can select another.
+    this.phase = 'closed';
+    this.abort.abort();
+    this.events.joinFailed?.(message);
+  }
+
+  private handleJoined(message: JoinedMessage): void {
+    const expectedSlot = this.intent.type === 'create' ? 1 : 2;
+    if (this.phase !== 'joining' || message.slot !== expectedSlot ||
+        (this.intent.type === 'join' && message.room !== this.intent.invitation.room)) {
+      throw new ClientError('The server assigned an invalid room or slot, or repeated joined.');
+    }
+    if (this.intent.type === 'join_open' && message.room !== this.intent.room) {
+      throw new ClientError('The server joined a different public room.');
+    }
+    this.joinedMessage = message;
+    this.phase = 'waiting';
+    this.progress = this.now();
+    this.events.joined(message);
+    if (this.intent.type === 'create' && this.intent.dropIn) this.start();
+  }
+
+  private handleNetworkStatus(message: NetworkStatusMessage, receivedAt: number): void {
+    // At startup a prepared peer can still be waiting for its first frame.
+    // The reported tick is server verification, never local advancement.
+    if (!this.joinedMessage || !['ready', 'running', 'completing'].includes(this.phase) ||
+        this.synchronization || message.tick > this.tick || this.tick - message.tick > LIVE_PENDING_FRAMES) {
+      throw new ClientError('Unexpected network recovery point.');
+    }
+    this.requireNetworkTime();
+    const waiting = this.networkWaiting;
+    if (message.state === 'waiting') {
+      if (waiting && message.tick < waiting.tick) throw new ClientError('Network verification moved backwards.');
+      if (!waiting) this.release();
+      if (this.abort.signal.aborted) return;
+      this.mask = 0;
+      this.networkWaiting = {
+        tick: message.tick,
+        // Repeated notices or partial ACKs cannot renew the first deadline.
+        deadline: Math.min(waiting?.deadline ?? Infinity,
+          receivedAt + Math.min(message.timeoutMs, NETWORK_WAIT_LIMIT_MS)),
+      };
+      this.requireNetworkTime();
+    } else {
+      if (!waiting || message.tick < waiting.tick) throw new ClientError('Unexpected network recovery confirmation.');
+      this.networkWaiting = null;
+      this.mask = 0;
+      // A control message does not count as native progress or renew idle.
+    }
+    this.events.networkStatus?.(message);
+  }
+
+  private handleJoinSync(message: JoinSyncMessage, receivedAt: number): void {
+    if (this.networkWaiting) throw new ClientError('A join crossed the network recovery boundary.');
+    const slot = this.joinedMessage?.slot;
+    // A terminal native frame may have left one later issued frame in
+    // flight. We deliberately ignore that frame, so a pause announced
+    // against the server's issued tip can exceed our terminal native tick.
+    // Keep waiting for its verified completion; never resume or extend it.
+    if (slot === 1 && this.phase === 'completing' && this.terminal &&
+        (this.initialPlayers === 1 || this.membershipVersion === 2) && this.livePlayers === 1 && message.tick >= this.tick) return;
+    const hostCanWait = slot === 1 && ['ready', 'running', 'completing'].includes(this.phase);
+    if (!slot || (this.initialPlayers !== 1 && this.membershipVersion !== 2) ||
+        (this.livePlayers !== 1 && !(slot === 2 && this.phase === 'replaying' && this.membershipVersion > 0)) ||
+        !(hostCanWait || (slot === 2 && this.phase === 'replaying'))) {
+      throw new ClientError('Unexpected second-player synchronization.');
+    }
+    if (message.state === 'paused') {
+      if (this.synchronization || message.tick < this.tick || message.verified > this.tick ||
+          (slot === 1 && message.tick !== this.tick)) {
+        throw new ClientError('The server changed the synchronization point or repeated its start.');
+      }
+      this.synchronization = {
+        tick: message.tick, verified: message.verified,
+        deadline: receivedAt + message.timeoutMs,
+        workFinishedAt: slot === 2 && message.tick === this.tick ? this.progress : null,
+      };
+      // No held movement or queued action may survive a deliberate pause.
+      // The server independently clears its input state at the same boundary.
+      this.mask = 0;
+    } else {
+      const sync = this.synchronization;
+      const deliveryGrace = slot === 1 ? HOST_RESUME_GRACE_MS
+        : message.state === 'progress' && message.verified === sync?.tick ? this.guestFinalControlGrace() : 0;
+      if (!sync || message.tick !== sync.tick ||
+          this.now() > sync.deadline + deliveryGrace) {
+        throw new ClientError('Synchronization continued outside the agreed point or time limit.');
+      }
+      if (message.state === 'progress') {
+        if (message.verified < sync.verified || message.verified > this.tick) {
+          throw new ClientError('The server reported unconfirmed join progress.');
+        }
+        sync.verified = message.verified;
+        // Progress does not move the fixed deadline or count as native work.
+      } else {
+        if (slot !== 1 || message.tick !== this.tick) {
+          throw new ClientError('Only the paused host can resume this world.');
+        }
+        this.synchronization = null;
+        this.mask = 0;
+        this.progress = this.now();
+      }
+    }
+    this.events.joinSync?.(message, slot);
+  }
+
+  private async handlePrepare(message: PrepareMessage): Promise<void> {
+    if (this.phase !== 'waiting' || !this.joinedMessage || message.swfHash !== this.swfHash) {
+      throw new ClientError('Invalid prepare order or mismatched SWF SHA256.');
+    }
+    this.phase = 'preparing';
+    this.initialPlayers = message.initialPlayers ?? 2;
+    this.livePlayers = this.initialPlayers;
+    this.membershipVersion = message.membershipVersion ?? 0;
+    this.replay = message.replay === true;
+    if (this.replay && this.joinedMessage.slot !== 2) throw new ClientError('The host cannot replay guest history.');
+    this.progress = this.now();
+    this.events.preparing(message);
+    await this.bridge.prepare(message, this.abort.signal, this.joinedMessage.slot);
+    if (this.abort.signal.aborted || this.phase !== 'preparing') return;
+    this.phase = this.replay ? 'replaying' : 'ready';
+    this.progress = this.now();
+    this.replayBatch = this.replay ? Math.min(message.replayBatchExtendedMax ?? message.replayBatchMax ?? 0, DEFAULT_REPLAY_BATCH_FRAMES) : 0;
+    this.replayDeadline = this.replay ? this.progress + REPLAY_WORK_LIMIT_MS : null;
+    const checkpointVersion = this.membershipVersion === 2 ? 2 : 1;
+    this.checkpointSupported = this.bridge.supportsCheckpoint?.() === true
+      && (!this.replay || message.checkpointVersion === checkpointVersion);
+    this.transport.send({
+      type: 'ready', ...(this.replayBatch ? { replayBatch: this.replayBatch } : {}),
+      ...(this.checkpointSupported ? { checkpointVersion } : {}),
+    });
+    this.events.prepared(this.joinedMessage.slot);
+    if (this.replay) this.events.replaying?.(0);
+  }
+
+  private handleCaughtUp(tick: number): void {
+    if (this.phase !== 'replaying' || tick !== this.tick || this.joinedMessage?.slot !== 2 || this.livePlayers !== 1) {
+      throw new ClientError('The server confirmed unverified match history.');
+    }
+    const now = this.now();
+    const grace = this.guestFinalControlGrace();
+    if (this.replayDeadline === null || now > this.replayDeadline + grace) {
+      throw new ClientError('The server confirmed a join after the absolute replay deadline.');
+    }
+    if (this.synchronization && (tick !== this.synchronization.tick ||
+        now > this.synchronization.deadline + grace)) {
+      throw new ClientError('The server confirmed a join outside the agreed synchronization.');
+    }
+    if (this.membershipVersion > 0) {
+      if (!this.bridge.finishReplay) throw new ClientError('The native bridge does not support completing the membership replay.');
+      this.bridge.finishReplay(tick);
+    }
+    this.synchronization = null;
+    this.phase = 'running';
+    this.replayDeadline = null;
+    this.replayBatch = 0;
+    this.awaitingGuestSpawn = true;
+    this.progress = this.now();
+  }
+
+  private async handleReplayFrames(frames: FrameMessage[]): Promise<void> {
+    if (this.phase !== 'replaying' || this.joinedMessage?.slot !== 2 || !this.replay ||
+        (this.initialPlayers !== 1 && this.membershipVersion !== 2) || this.replayBatch < 1 ||
+        frames.length > this.replayBatch || frames[0].tick !== this.tick + 1 ||
+        (this.synchronization && frames[frames.length - 1].tick > this.synchronization.tick)) {
+      throw new ClientError('A replay batch arrived without negotiation or out of sequence. ACK was not sent.');
+    }
+    // Validate the entire packet before its first native frame. The
+    // shared owner budget also covers already queued packet boundaries.
+    let roster = this.livePlayers;
+    for (const frame of frames) {
+      if ((frame.leave && (this.membershipVersion === 0 || roster !== 2 || frame.p2 !== 0)) ||
+          (frame.join && roster !== 1) || (roster === 1 && !frame.join && frame.p2 !== 0)) {
+        throw new ClientError('The replay batch contains an unsupported membership change. ACK was not sent.');
+      }
+      if (frame.join) roster = 2;
+      if (frame.leave) roster = 1;
+    }
+    await this.receiveReplayFrames(frames);
+  }
+
+  private handleCompleted(tick: number, complete: string): void {
+    if (this.phase !== 'completing' || tick !== this.tick || complete !== this.terminal) {
+      throw new ClientError('Server completion differs from the original game result.');
+    }
+    this.phase = 'completed';
+    this.synchronization = null;
+    this.checkpointRequest = null;
+    this.checkpointWait = null;
+    this.clearNetworkWaiting();
+    this.events.completed?.(tick, complete);
   }
 
   private enqueueReplay(message: ServerMessage, receivedAt: number): Promise<void> {
@@ -574,6 +628,7 @@ export class OriginalSession {
 
   private clearReplayInbox(): void {
     if (this.replayTimer !== null) clearTimeout(this.replayTimer);
+    this.replayTimer = null;
     this.replayResume?.();
     this.replayInboxActive?.resolve();
     this.replayInboxActive = null;
@@ -784,7 +839,8 @@ export class OriginalSession {
       snapshot = this.bridge.exportCheckpoint();
       if (snapshot.tick !== this.tick) throw new ClientError('The native export belongs to a different tick.');
     } catch {
-      this.transport.send({ type: 'checkpoint_unavailable', id: request.id });
+      try { this.transport.send({ type: 'checkpoint_unavailable', id: request.id }); }
+      catch { this.fail('Could not transfer the world snapshot.'); }
       return;
     }
     void packCheckpoint(request.id, snapshot, this.abort.signal).then(({ header, chunks }) => {
@@ -837,6 +893,7 @@ export class OriginalSession {
   }
 
   checkTimeout(): void {
+    if (this.phase === 'closed' || this.phase === 'failed' || this.phase === 'completed') return;
     if (this.nativeWorkDeadline !== null && this.now() > this.nativeWorkDeadline) {
       this.fail('The live native step exceeded the agreed time limit. ACK was not sent.');
       return;
@@ -901,11 +958,19 @@ export class OriginalSession {
     if (this.phase === 'closed') return;
     this.release();
     this.phase = 'closed';
+    this.clearTransientState();
+    try { this.transport.close(); } catch { /* already closed */ }
+  }
+
+  private clearTransientState(): void {
     this.synchronization = null;
+    this.checkpointRequest = null;
+    this.checkpointWait = null;
+    this.nativeWorkDeadline = null;
+    this.replayDeadline = null;
     this.clearNetworkWaiting();
     this.abort.abort();
     this.clearReplayInbox();
-    try { this.transport.close(); } catch { /* already closed */ }
   }
 
   private release(): void {
@@ -935,10 +1000,7 @@ export class OriginalSession {
     if (this.phase === 'closed' || this.phase === 'failed' || this.phase === 'completed') return;
     this.release();
     this.phase = 'failed';
-    this.synchronization = null;
-    this.clearNetworkWaiting();
-    this.abort.abort();
-    this.clearReplayInbox();
+    this.clearTransientState();
     try { this.transport.close(); } catch { /* already closed */ }
     this.events.failed(message);
   }

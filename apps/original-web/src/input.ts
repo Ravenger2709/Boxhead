@@ -154,13 +154,15 @@ export class OriginalInput {
     const editing = target instanceof Element && Boolean(target.closest('input, textarea, select, button, [contenteditable="true"]'));
     const focused = event.composedPath().includes(this.stage) ||
       document.activeElement === this.stage || this.stage.contains(document.activeElement);
-    if (!editing && focused) event.preventDefault();
+    const shortcut = event.ctrlKey || event.metaKey || event.altKey
+      || event.code === 'Escape' || /^F(?:[1-9]|1[0-2])$/.test(event.code);
+    if (!editing && focused && !shortcut) event.preventDefault();
     const key = eventKeyCode(event);
     if (event.type === 'keyup') {
       if (this.held.delete(key)) this.publish();
       return;
     }
-    if (!this.enabled || !this.slot || editing || !focused || event.isComposing) return;
+    if (!this.enabled || !this.slot || editing || !focused || event.isComposing || shortcut) return;
     // Snapshot only this browser's personal online keys; never the peer slot's
     // saved offline bindings. Existing physical release/focus semantics remain.
     const bindings = this.bindings;

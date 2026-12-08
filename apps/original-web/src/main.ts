@@ -54,6 +54,7 @@ export class OriginalApp {
   private synchronizationVerified = 0;
   private synchronizationTarget: number | null = null;
   private synchronizationTimeoutMs = 0;
+  private peerLeftDuringNetworkWait = false;
 
   constructor() {
     mountFullscreen(element('game-display'), this.stage, element<HTMLButtonElement>('fullscreen'), element('fullscreen-message'));
@@ -158,6 +159,7 @@ export class OriginalApp {
     const reuse = intent.type === 'join_open' && this.browsing && this.socket?.readyState === WebSocket.OPEN;
     if (!reuse) this.closeNetwork();
     this.browsing = false;
+    this.peerLeftDuringNetworkWait = false;
     this.room = intent.type === 'create'
       ? { name: intent.name, mode: intent.setup.mode, map: intent.setup.map }
       : selected ? { name: selected.name, mode: selected.mode, map: selected.map } : {};
@@ -185,7 +187,11 @@ export class OriginalApp {
       },
       peer: (connected) => {
         if (!current()) return;
-        if (this.synchronizationKind) return;
+        if (this.synchronizationKind) {
+          if (this.synchronizationKind === 'network') this.peerLeftDuringNetworkWait = !connected;
+          return;
+        }
+        this.peerLeftDuringNetworkWait = false;
         if (this.worldStarted) this.show(connected ? 'Player 2 joined.' : 'Your game continues. A friend can join from ROOM LIST.', 'online');
         else if (!(intent.type === 'create' && intent.dropIn)) this.updateLobby(connected);
       },
@@ -247,6 +253,8 @@ export class OriginalApp {
       },
       completed: (_tick, complete) => {
         if (!current()) return;
+        if (this.watchdog !== undefined) clearInterval(this.watchdog);
+        this.watchdog = undefined;
         this.input?.destroy();
         this.input = null;
         this.clearSynchronization();
@@ -299,16 +307,15 @@ export class OriginalApp {
       if (!current()) return;
       try {
         const message = parseServerMessage(event.data);
+        if (this.session) { void this.session.receiveParsed(message); return; }
         if (message.type === 'rooms') {
-          // Stale discovery updates cannot paint over a joined lobby or world.
-          if (this.browsing && !this.session) {
+          if (this.browsing) {
             this.rooms = message.rooms;
             this.update({ state: 'rooms', payload: { rooms: message.rooms } });
             this.show(message.rooms.length ? 'Choose a room in the game.' : 'No open rooms yet. Create one to start playing.', 'browsing');
           }
           return;
         }
-        if (this.session) { void this.session.receive(event.data); return; }
         throw new ClientError('Room list unavailable. Return to ONLINE and try again.');
       } catch (error) { this.fail(publicError(error)); }
     });
@@ -318,7 +325,9 @@ export class OriginalApp {
       else this.fail('Room list disconnected. Open ROOM LIST again.');
     });
     socket.addEventListener('error', () => {
-      if (current()) this.fail('Could not connect to the game server. Return to ONLINE and try again.');
+      if (current() && this.session?.phase !== 'completed') {
+        this.fail('Could not connect to the game server. Return to ONLINE and try again.');
+      }
     });
     this.watchdog = setInterval(() => {
       if (!current()) return;
@@ -384,6 +393,8 @@ export class OriginalApp {
       return;
     }
     if (this.synchronizationKind === 'network') this.clearSynchronization();
+    const peerLeft = this.peerLeftDuringNetworkWait;
+    this.peerLeftDuringNetworkWait = false;
     if (!message) return;
     const playable = this.session?.phase === 'running';
     // Keep the initial loading cover until a real first native frame runs.
@@ -391,7 +402,8 @@ export class OriginalApp {
     this.input?.setEnabled(playable);
     if (playable) this.stage.focus();
     this.show(this.session?.phase === 'completing' ? 'Round finished. Waiting for the result…'
-      : playable ? 'Connection restored. Your game continues.' : 'Connection restored. Starting the game…',
+      : playable ? (peerLeft ? 'Player 2 left. Your game continues. A friend can join from ROOM LIST.' : 'Connection restored. Your game continues.')
+        : 'Connection restored. Starting the game…',
     playable || this.session?.phase === 'completing' ? 'online' : 'ready');
   }
 
@@ -475,6 +487,7 @@ export class OriginalApp {
     if (this.watchdog !== undefined) clearInterval(this.watchdog);
     this.watchdog = undefined;
     this.browsing = false;
+    this.peerLeftDuringNetworkWait = false;
     this.rooms = [];
     this.room = {};
     this.slot = null;
@@ -486,6 +499,7 @@ export class OriginalApp {
     this.abort.abort();
     this.abort = new AbortController();
     this.closeNetwork();
+    this.playerIdentity.hide?.();
     this.bridge = null;
     this.swfHash = '';
     this.menuSeq = 0;
@@ -502,6 +516,7 @@ export class OriginalApp {
 
   private fail(message: string): void {
     this.closeNetwork();
+    this.playerIdentity.hide?.();
     this.clearSynchronization();
     delete this.stage.dataset.networkPreparation;
     this.clearFragment();
