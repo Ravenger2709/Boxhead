@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { createOriginalServer } from './service.mjs';
 import { createConsoleSink, createRemoteAddressResolver } from './telemetry.mjs';
+import { createRotatingLogger } from './rotating-logger.mjs';
 
 // Startup/help/shutdown diagnostics can run outside the telemetry lifecycle.
 // Use the same bounded, asynchronous-error-safe transport for these fixed lines.
@@ -52,20 +53,28 @@ export async function main(args = process.argv.slice(2), environment = process.e
     diagnostic(process.stdout, 'Usage: node apps/original-server/index.mjs [--host HOST] [--port PORT] [--web-root DIRECTORY] [--metrics-interval-ms MILLISECONDS] [--trusted-proxy-ips IP,IP]\nForwarded client IPs are accepted only from explicitly listed proxy addresses; default: none.\nConsole commands: status, players, rooms, help');
     return null;
   }
-  const service = createOriginalServer(config);
+  const logger = environment.LOG_DIRECTORY ? await createRotatingLogger(environment.LOG_DIRECTORY) : null;
+  let service;
   try {
+    service = createOriginalServer({ ...config, logger: logger?.write });
     await service.listen();
   } catch (error) {
-    await service.close();
+    try {
+      await service?.close();
+    } finally {
+      await logger?.close();
+    }
     throw error;
   }
   const address = service.address();
-  diagnostic(process.stdout, JSON.stringify({
+  const listening = JSON.stringify({
     event: 'original_lockstep_listening',
     mode: 'server-coordinated-lockstep',
     host: address.address,
     port: address.port,
-  }));
+  });
+  if (logger) logger.write(listening);
+  else diagnostic(process.stdout, listening);
   let stopping = false;
   const consoleInput = createInterface({ input: process.stdin, terminal: false });
   consoleInput.on('line', (line) => {
@@ -77,7 +86,7 @@ export async function main(args = process.argv.slice(2), environment = process.e
     consoleInput.close();
     process.off('SIGTERM', shutdown);
     process.off('SIGINT', shutdown);
-    return closeService();
+    return closeService().finally(() => logger?.close());
   };
   const shutdown = async () => {
     if (stopping) return;
