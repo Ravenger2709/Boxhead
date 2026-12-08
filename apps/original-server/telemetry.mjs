@@ -258,7 +258,7 @@ export function createTelemetry({ rooms, peers, intervalMs = 30_000, write } = {
   function event(eventName, fields = {}, level = 'info', archiveOnly = false) {
     line(JSON.stringify({ time: new Date().toISOString(), level, event: eventName, ...fields }), archiveOnly);
     const message = humanEvent(eventName, fields);
-    if (message) line(`BOXHEAD: ${message}`);
+    if (message) line(`BOXHEAD: ${message}`, archiveOnly);
   }
 
   function state(peer) {
@@ -492,6 +492,9 @@ export function createTelemetry({ rooms, peers, intervalMs = 30_000, write } = {
   return {
     connected, identify, joined, played, left, closed, ping, pong, acknowledge,
     report, start, stop,
+    recordDrop: (count = 1) => {
+      if (Number.isSafeInteger(count) && count > 0) droppedLogs += count;
+    },
     rejected: (peer, reason) => event('client_rejected', { ...identityFields(peer), reason }, 'warn'),
     roomEvent: (name, room, reason, fields = {}) => event(name, { room: roomState(room).ref,
       map: room.map, mode: room.mode, tick: room.tick, ...(reason ? { reason } : {}), ...fields }),

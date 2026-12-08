@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
 import { createOriginalServer } from '../../apps/original-server/service.mjs';
@@ -12,12 +13,13 @@ import { createOriginalServer } from '../../apps/original-server/service.mjs';
 const args = process.argv.slice(2);
 const option = (key, fallback) => args.includes(key) ? args[args.indexOf(key) + 1] : fallback;
 const webRoot = path.resolve(option('--web-root', 'dist/original-web'));
-const out = path.resolve(option('--out', 'tmp/guest-rejoin-' + Date.now()));
+const out = path.resolve(option('--out', path.join(tmpdir(), `boxhead-guest-rejoin-${Date.now()}-${process.pid}`)));
 const chrome = option('--chrome', process.env.CHROME_BIN || process.env.CHROME_PATH || '');
 const mode = option('--mode', 'Coop');
 const initialPlayers = Number(option('--initial-players', '1'));
 assert(['Coop', 'DeathMatch'].includes(mode) && [1, 2].includes(initialPlayers), 'Invalid mode or initial player count');
 const deadline = Date.now() + Number(option('--timeout-ms', '300000'));
+await mkdir(path.dirname(out), { recursive: true });
 await mkdir(out, { recursive: false });
 const report = { pass: false, stage: 'setup', checks: [], errors: [], clients: [],
   limits: ['Independent local Chromium processes, not a WAN test.',

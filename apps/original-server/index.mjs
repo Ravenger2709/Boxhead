@@ -53,10 +53,18 @@ export async function main(args = process.argv.slice(2), environment = process.e
     diagnostic(process.stdout, 'Usage: node apps/original-server/index.mjs [--host HOST] [--port PORT] [--web-root DIRECTORY] [--metrics-interval-ms MILLISECONDS] [--trusted-proxy-ips IP,IP]\nForwarded client IPs are accepted only from explicitly listed proxy addresses; default: none.\nConsole commands: status, players, rooms, help');
     return null;
   }
-  const logger = environment.LOG_DIRECTORY ? await createRotatingLogger(environment.LOG_DIRECTORY) : null;
+  let pendingLoggerDrops = 0;
   let service;
+  const logger = environment.LOG_DIRECTORY
+    ? await createRotatingLogger(environment.LOG_DIRECTORY, {
+      onDrop: (count) => {
+        if (service) service.recordDroppedLogs(count);
+        else pendingLoggerDrops += count;
+      },
+    }) : null;
   try {
     service = createOriginalServer({ ...config, logger: logger?.write });
+    if (pendingLoggerDrops > 0) service.recordDroppedLogs(pendingLoggerDrops);
     await service.listen();
   } catch (error) {
     try {
@@ -77,6 +85,7 @@ export async function main(args = process.argv.slice(2), environment = process.e
   else diagnostic(process.stdout, listening);
   let stopping = false;
   const consoleInput = createInterface({ input: process.stdin, terminal: false });
+  consoleInput.on('error', () => { /* Closed or detached container stdin must not crash gameplay. */ });
   consoleInput.on('line', (line) => {
     const command = line.trim().toLowerCase();
     if (command && !stopping) service.consoleCommand(command);
